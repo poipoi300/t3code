@@ -88,11 +88,7 @@ fn next_frame_id() -> u64 {
 /// Whether the platform saves an app's files: where it has a save dialog and a file system. The
 /// web's guests get no `downloadFile` capability (a page there cannot hand the browser a file).
 fn downloads_supported() -> bool {
-    cfg!(not(any(
-        target_arch = "wasm32",
-        target_os = "android",
-        target_os = "ios"
-    )))
+    crate::runtime::save::saves_supported()
 }
 
 pub(crate) fn mcp_app<P: Platform + Clone + 'static>(
@@ -452,25 +448,21 @@ async fn save(file: DownloadBytes) -> Result<(), AppFailure> {
     save_with(file, t3_client::mcp_apps::downloads::write_new_file).await
 }
 
-/// [`save`] with its writer: the write (up to 25 MiB, then a sync) runs on a blocking worker,
-/// never the UI thread. A failed write is told to the app and, as a browser's download list
-/// would, to the reader.
+/// [`save`] with its writer (`crate::runtime::save`): the write (up to 25 MiB, then a sync) runs on
+/// a blocking worker, never the UI thread. A failed write is told to the app and, as a browser's
+/// download list would, to the reader.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 async fn save_with(
     file: DownloadBytes,
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()> + Send + 'static,
 ) -> Result<(), AppFailure> {
-    let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(file.name.clone());
-    let path = match nsh_core::element::pick_save_path(dialog).await {
-        Ok(Some(path)) => path,
-        Ok(None) => return Err(AppFailure::Refused("Declined by the user.".into())),
-        Err(error) => return Err(AppFailure::Failed(error)),
-    };
+    use crate::runtime::save::SaveOutcome;
     let DownloadBytes { name, bytes, .. } = file;
-    let written = match nsh_core::prelude::blocking(move || write(&path, &bytes)).await {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "The save did not finish.".to_owned(),
+    let written = match crate::runtime::save::save_bytes(name.clone(), bytes, write).await {
+        SaveOutcome::Saved => return Ok(()),
+        SaveOutcome::Declined => return Err(AppFailure::Refused("Declined by the user.".into())),
+        SaveOutcome::Unasked(error) => return Err(AppFailure::Failed(error)),
+        SaveOutcome::Failed(error) => error,
     };
     crate::ui::toast::toast_manager().add(crate::ui::toast::ToastOptions {
         variant: crate::ui::toast::Variant::Error,

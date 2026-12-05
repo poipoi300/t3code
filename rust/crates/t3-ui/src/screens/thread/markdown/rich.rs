@@ -139,6 +139,7 @@ impl MarkdownMediaActions {
                     src,
                     reference,
                     can_open_file: false,
+                    asset: None,
                 },
                 open_file: None,
             },

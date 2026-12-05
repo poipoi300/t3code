@@ -44,6 +44,43 @@ impl<P: Platform + Clone + 'static> ProjectFiles<P> {
     }
 }
 
+impl<P: Platform + Clone + 'static> ProjectFiles<P> {
+    /// The bytes of the media an action reads ([`crate::preview::media_bytes::media_read`]), at
+    /// most `limit`: a host asset through a freshly minted URL (refused without this connection's
+    /// read grant), an inline URL decoded here, or one cookieless `GET` of a web address.
+    pub fn media_bytes(
+        &self,
+        read: crate::preview::media_bytes::MediaRead,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<Vec<u8>, String>> {
+        use crate::preview::media_bytes::{
+            MediaRead, TOO_LARGE, UNAVAILABLE, data_url_bytes, web_media_bytes,
+        };
+        match read {
+            MediaRead::Asset(asset) => {
+                let bytes = self.asset_bytes(&asset.environment, asset.resource, limit, None);
+                async move {
+                    bytes.await.map_err(|error| {
+                        match error {
+                            AssetReadError::TooLarge => TOO_LARGE,
+                            AssetReadError::Unavailable => UNAVAILABLE,
+                        }
+                        .to_owned()
+                    })
+                }
+                .boxed_local()
+            }
+            MediaRead::Inline(src) => {
+                ready(data_url_bytes(&src, limit).map_err(str::to_owned)).boxed_local()
+            }
+            MediaRead::Web(url) => {
+                let platform = self.platform.clone();
+                async move { web_media_bytes(&platform, &url, limit).await }.boxed_local()
+            }
+        }
+    }
+}
+
 async fn read_signed_asset(
     platform: &impl Platform,
     url: &str,

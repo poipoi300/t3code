@@ -1009,6 +1009,7 @@ fn default_media_block(row: &UserRow, _context: &UserRowContext) -> impl IntoEle
                         src: Some(src.clone()),
                         reference: None,
                         can_open_file: false,
+                        asset: None,
                     },
                     crate::screens::preview::media::MediaHost { can_read: true },
                     None,

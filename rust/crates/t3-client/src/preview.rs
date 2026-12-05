@@ -6,6 +6,7 @@ pub mod device;
 pub mod file_path;
 pub mod gesture;
 pub mod media_actions;
+pub mod media_bytes;
 pub mod mini_player;
 pub mod open;
 pub mod settings;

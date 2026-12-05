@@ -1,8 +1,8 @@
 //! The media context menu (`MediaActions.tsx`, `packages/client-runtime/src/mediaActions.ts`).
 //!
 //! Which actions an image or video offers, and what a copy action puts on the clipboard. Saving
-//! and copying the image itself need the asset URL and a binary clipboard; they are offered
-//! disabled until the host provides both.
+//! and copying the image itself read its bytes (`super::media_bytes`); a host that cannot save
+//! or put an image on the clipboard offers them disabled.
 use crate::workspace::project_ops::paths::is_windows_absolute_path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,14 @@ impl MediaReference {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The host asset an image or video is read from (TS `MediaActionSource.asset`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaAsset {
+    pub environment: crate::types::EnvironmentId,
+    pub resource: t3_contracts::assets::AssetResource,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MediaSource {
     pub kind: MediaKind,
     pub name: String,
@@ -171,6 +178,8 @@ pub struct MediaSource {
     pub reference: Option<MediaReference>,
     /// The file viewer can open it.
     pub can_open_file: bool,
+    /// Where Save and Copy image read it from, before `src`.
+    pub asset: Option<MediaAsset>,
 }
 
 /// `MediaActionId`.
@@ -210,7 +219,7 @@ pub fn media_menu(
     can_save: bool,
     can_copy_image: bool,
 ) -> Vec<MediaMenuItem> {
-    let unavailable = !can_read || source.src.is_none();
+    let unavailable = !can_read || (source.src.is_none() && source.asset.is_none());
     let item = |action, label, disabled| MediaMenuItem {
         action,
         label,
@@ -282,7 +291,7 @@ pub fn clipboard_text(
 
 /// A chat image or video drawn from a host asset, with the workspace-relative path its "Open in
 /// file viewer" opens.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AssetMediaActions {
     pub source: MediaSource,
     /// Set exactly when `source.can_open_file` is.
@@ -331,9 +340,60 @@ pub fn asset_media_actions_source(
             src,
             reference,
             can_open_file: open_file.is_some(),
+            asset: None,
         },
         open_file,
     }
+}
+
+/// `mediaReferenceFileName`: a file's last path segment, or a URL path's, percent-decoded where
+/// that is valid UTF-8.
+pub fn media_reference_file_name(reference: &MediaReference) -> Option<String> {
+    let name = match &reference.0 {
+        Reference::File { path, .. } => {
+            let windows = is_windows_absolute_path(path) || path.starts_with("//");
+            let last = if windows {
+                path.rsplit(['\\', '/']).next()
+            } else {
+                path.rsplit('/').next()
+            };
+            return last.filter(|name| !name.is_empty()).map(str::to_owned);
+        }
+        Reference::Url(url) => {
+            let absolute = if url.starts_with("//") {
+                format!("https:{url}")
+            } else {
+                url.clone()
+            };
+            let parsed = url::Url::parse(&absolute).ok()?;
+            parsed.path().rsplit('/').next()?.to_owned()
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(
+        percent_encoding::percent_decode_str(&name)
+            .decode_utf8()
+            .map_or(name.clone(), |decoded| decoded.into_owned()),
+    )
+}
+
+/// `mediaFileName`: the name a save suggests (before `safe_file_name`): the reference's file
+/// name, else the media's name, else its kind.
+pub fn media_file_name(source: &MediaSource) -> String {
+    source
+        .reference
+        .as_ref()
+        .and_then(media_reference_file_name)
+        .or_else(|| (!source.name.is_empty()).then(|| source.name.clone()))
+        .unwrap_or_else(|| {
+            match source.kind {
+                MediaKind::Image => "image",
+                MediaKind::Video => "video",
+            }
+            .to_owned()
+        })
 }
 
 /// The tooltip: the file's path or the URL.
@@ -356,6 +416,7 @@ mod tests {
             src: Some("data:image/png;base64,AA==".into()),
             reference,
             can_open_file: true,
+            asset: None,
         }
     }
 
@@ -605,5 +666,40 @@ mod tests {
             Some("https://a.example/i.png")
         );
         assert!(!actions.source.can_open_file);
+    }
+
+    #[test]
+    fn a_save_suggests_the_references_file_name_then_the_media_name() {
+        let named = |reference| MediaSource {
+            name: String::new(),
+            ..image(reference)
+        };
+        assert_eq!(
+            media_file_name(&image(Some(MediaReference::file(
+                "/repo/shots/a b.png",
+                None
+            )))),
+            "a b.png"
+        );
+        assert_eq!(
+            media_file_name(&image(Some(MediaReference::file("C:\\shots\\x.png", None)))),
+            "x.png"
+        );
+        assert_eq!(
+            media_file_name(&image(MediaReference::url(
+                "https://a.example/p/%E2%9C%93.png?x=1"
+            ))),
+            "\u{2713}.png"
+        );
+        // Not valid UTF-8 once decoded: kept as written.
+        assert_eq!(
+            media_file_name(&image(MediaReference::url("https://a.example/%FF.png"))),
+            "%FF.png"
+        );
+        assert_eq!(
+            media_file_name(&image(MediaReference::url("https://a.example/"))),
+            "shot.png"
+        );
+        assert_eq!(media_file_name(&named(None)), "image");
     }
 }

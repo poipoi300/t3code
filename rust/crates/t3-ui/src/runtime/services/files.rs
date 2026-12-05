@@ -34,6 +34,13 @@ impl<P: Platform + Clone + 'static> FilesService for FilesBinding<P> {
     fn read_access(&self, environment: &EnvironmentId) -> ReadAccess {
         self.0.read_access(environment)
     }
+    fn media_bytes(
+        &self,
+        read: t3_client::preview::media_bytes::MediaRead,
+        limit: usize,
+    ) -> LocalBoxFuture<'static, Result<Vec<u8>, String>> {
+        self.0.media_bytes(read, limit)
+    }
     fn access_changes(&self, environment: &EnvironmentId) -> LocalBoxStream<'static, ()> {
         self.0.changes(environment)
     }

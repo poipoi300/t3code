@@ -37,6 +37,66 @@ pub(crate) fn raster_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     (static_raster && bounded_size(width, height)).then_some((mime, width, height))
 }
 
+/// TS `readMediaPng`'s refusals, for an image Copy image cannot put on the clipboard.
+pub(crate) const COPY_UNDECODABLE: &str =
+    "This image could not be decoded for copying. Try saving it instead.";
+pub(crate) const COPY_TOO_LARGE: &str =
+    "This image is too large or has no usable dimensions. Try saving it instead.";
+
+/// TS `readMediaPng` for the native clipboard: `bytes` as a PNG of at most `max_png` bytes. A
+/// bounded still PNG ([`raster_info`]) is kept as it is; a bounded JPEG is decoded, never past the
+/// size its header gave, and encoded as PNG. Anything else (SVG, GIF, an animated or oversized
+/// raster, bytes that only claim to be an image) is refused before any platform decoder sees it.
+pub(crate) fn clipboard_png(bytes: &[u8], max_png: usize) -> Result<Vec<u8>, &'static str> {
+    let Some((mime, width, height)) = raster_info(bytes) else {
+        let oversized = image_mime(bytes).is_some()
+            && image_size(bytes).is_some_and(|(width, height)| !bounded_size(width, height));
+        return Err(if oversized {
+            COPY_TOO_LARGE
+        } else {
+            COPY_UNDECODABLE
+        });
+    };
+    let png = match mime {
+        "image/png" => bytes.to_vec(),
+        "image/jpeg" => jpeg_png(bytes, width, height).ok_or(COPY_UNDECODABLE)?,
+        _ => return Err(COPY_UNDECODABLE),
+    };
+    if png.len() > max_png {
+        return Err(COPY_TOO_LARGE);
+    }
+    Ok(png)
+}
+
+/// A JPEG of `width` × `height` (its checked header) as an RGB PNG.
+fn jpeg_png(jpeg: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(width as usize)
+        .set_max_height(height as usize)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    if (u32::from(info.width), u32::from(info.height)) != (width, height)
+        || pixels.len() != width as usize * height as usize * 3
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&pixels))
+        .ok()?;
+    Some(out)
+}
+
 pub(super) fn bounded_size(width: u32, height: u32) -> bool {
     width > 0
         && height > 0
@@ -226,6 +286,37 @@ mod tests {
         )
         .expect("PNG fixture")
         .1
+    }
+
+    #[test]
+    fn a_copied_image_is_a_bounded_png_and_nothing_else_reaches_the_clipboard() {
+        // A still PNG is kept byte for byte.
+        let png = png();
+        assert_eq!(clipboard_png(&png, 1 << 20), Ok(png.clone()));
+        // A JPEG becomes a PNG of its own size.
+        let jpeg: &[u8] = include_bytes!("../../../../tests/ui/prv_2.jpg");
+        let (_, width, height) = raster_info(jpeg).expect("fixture");
+        let converted = clipboard_png(jpeg, usize::MAX).expect("converted");
+        let reader = png::Decoder::new(converted.as_slice())
+            .read_info()
+            .expect("a PNG");
+        assert_eq!((reader.info().width, reader.info().height), (width, height));
+        // Over the PNG bound once encoded.
+        assert_eq!(clipboard_png(&png, png.len() - 1), Err(COPY_TOO_LARGE));
+        // A header claiming far more pixels than any preview draws.
+        let mut bomb = png.clone();
+        bomb[16..20].copy_from_slice(&65_535_u32.to_be_bytes());
+        bomb[20..24].copy_from_slice(&65_535_u32.to_be_bytes());
+        assert_eq!(clipboard_png(&bomb, usize::MAX), Err(COPY_TOO_LARGE));
+        // Not a raster, or a raster the clipboard path does not take.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>"#;
+        assert_eq!(clipboard_png(svg, usize::MAX), Err(COPY_UNDECODABLE));
+        assert_eq!(
+            clipboard_png(b"GIF89a\x01\0\x01\0", usize::MAX),
+            Err(COPY_UNDECODABLE)
+        );
+        assert_eq!(clipboard_png(b"corrupt", usize::MAX), Err(COPY_UNDECODABLE));
+        assert_eq!(clipboard_png(&png[..41], usize::MAX), Err(COPY_UNDECODABLE));
     }
 
     #[test]

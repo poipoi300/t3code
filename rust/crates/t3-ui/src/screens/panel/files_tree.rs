@@ -53,6 +53,17 @@ pub trait FilesService {
     /// A web `localStorage` preference, kept in the client's local preferences.
     fn preference(&self, key: &'static str) -> LocalBoxFuture<'static, Option<serde_json::Value>>;
     fn set_preference(&self, key: &'static str, value: serde_json::Value);
+    /// The bytes behind a media action (Save, Copy image), at most `limit`
+    /// (`ProjectFiles::media_bytes`). Without a client nothing is read.
+    fn media_bytes(
+        &self,
+        _read: t3_client::preview::media_bytes::MediaRead,
+        _limit: usize,
+    ) -> LocalBoxFuture<'static, Result<Vec<u8>, String>> {
+        Box::pin(futures::future::ready(Err(
+            t3_client::preview::media_bytes::UNAVAILABLE.to_owned(),
+        )))
+    }
     /// `projects.listEntries` for one folder, as FileBreadcrumbs' contents menu reads it.
     fn folder_entries(
         &self,

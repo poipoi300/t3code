@@ -220,15 +220,21 @@ fn chat_markdown_asset_image(
             } else {
                 &image.alt
             };
+            let mut actions = asset_media_actions_source(
+                &image.resource,
+                MediaKind::Image,
+                name,
+                props.src.clone(),
+                media.workspace_root.as_deref(),
+                None,
+            );
+            // `assetMediaActionsSource`'s `asset`: Save and Copy image mint their own URL.
+            actions.source.asset = Some(t3_client::preview::media_actions::MediaAsset {
+                environment: media.thread.environment.clone(),
+                resource: image.resource.clone(),
+            });
             props.actions = Some(MarkdownMediaActions {
-                actions: asset_media_actions_source(
-                    &image.resource,
-                    MediaKind::Image,
-                    name,
-                    props.src.clone(),
-                    media.workspace_root.as_deref(),
-                    None,
-                ),
+                actions,
                 host_environment: host.clone(),
                 thread: Some(media.thread.clone()),
             });

@@ -716,17 +716,22 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                     revision,
                 };
                 // FilePreviewPanel's `actionsSource`: the file's path, relative to the workspace.
-                let actions = |kind| t3_client::preview::media_actions::MediaSource {
+                // Save and Copy image read the file through a fresh URL of the same resource.
+                let actions = |kind, resource: &AssetResource| t3_client::preview::media_actions::MediaSource {
                     kind,
                     name: path.clone(),
                     src: None,
                     reference: Some(t3_client::preview::media_actions::MediaReference::file(&absolute, Some(&cwd))),
                     can_open_file: false,
+                    asset: Some(t3_client::preview::media_actions::MediaAsset {
+                        environment: environment.clone(),
+                        resource: resource.clone(),
+                    }),
                 };
                 if kinds.image {
                     let resource = preview::workspace_asset_resource(AssetKind::WorkspaceFile, &thread_id, false, &cwd, &absolute);
+                    let actions = actions(t3_client::preview::media_actions::MediaKind::Image, &resource);
                     let asset = asset(resource, mutation.get());
-                    let actions = actions(t3_client::preview::media_actions::MediaKind::Image);
                     return Some(untracked(|| file_formats::image_preview(asset, path, Some(actions))));
                 }
                 let notebook = preview::office_preview_kind(&path) == Some("ipynb");
@@ -739,9 +744,9 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 };
                 if let Some(kind) = playback {
                     let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
-                    let asset = asset(resource, mutation.get());
                     let actions = (kind == file_formats::PlaybackKind::Video)
-                        .then(|| actions(t3_client::preview::media_actions::MediaKind::Video));
+                        .then(|| actions(t3_client::preview::media_actions::MediaKind::Video, &resource));
+                    let asset = asset(resource, mutation.get());
                     return Some(untracked(|| file_formats::playback_preview(asset, kind, path, visible, actions)));
                 }
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
