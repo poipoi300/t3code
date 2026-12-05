@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import readline from "node:readline";
 import {fileURLToPath} from "node:url";
+import {realpathSync} from "node:fs";
 import {ServerBrowserContexts,presentAsChrome} from "./contexts.mjs";
 import * as Page from "./page.mjs";
 import {installPdfDocumentNavigation,isPdfAssetUrl} from "./pdf.mjs";
@@ -553,7 +554,10 @@ async function dispatch(command) {
     default:throw new Error("Unknown driver command");
   }
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves links in `import.meta.url` but not in argv, and the driver starts the worker from
+// TMPDIR, which is often reached through a link (macOS /var -> /private/var).
+const startedAsMain=()=>{try{return Boolean(process.argv[1])&&realpathSync(process.argv[1])===realpathSync(fileURLToPath(import.meta.url));}catch{return false;}};
+if (startedAsMain()) {
 await fs.rm(config.downloadsDir,{recursive:true,force:true}).catch(error=>emit("diagnostic",{message:`Could not clear earlier downloads: ${error}`}));
 const lines=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
 lines.on("line",line=>{
