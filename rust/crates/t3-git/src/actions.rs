@@ -118,7 +118,9 @@ pub(crate) struct WorkerFence(std::sync::Mutex<Vec<std::sync::Weak<WorkerClaim>>
 
 struct WorkerClaim {
     folder: Option<PathBuf>,
-    repository: Option<crate::FileId>,
+    // Device and inode only: a bound handle records birth time after an overlayfs copy-up,
+    // while an unbound handle may have read it before.
+    repository: Option<(u64, u64)>,
     exclusive: bool,
 }
 
@@ -146,7 +148,8 @@ impl Git {
                     return crate::FileId::directory(&common).ok();
                 }
                 None
-            });
+            })
+            .map(|id| (id.device, id.inode));
         let claim = Arc::new(WorkerClaim {
             folder,
             repository,

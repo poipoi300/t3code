@@ -139,11 +139,28 @@ top-level `.git` entry, the Git directory and the common directory, and every ma
 carries its entry's id. The identity uses birth time at native precision where
 the filesystem provides a stable value.
 
-| Linux filesystem | How a recreated entry is detected | Remaining risk |
+| Linux filesystem | What detects a replaced `.git` | Remaining risk |
 | --- | --- | --- |
-| ext4 with birth time, XFS v5, btrfs, tmpfs with birth time | Device and inode, plus birth time when the inode is recycled. | A recycled inode with the same reported birth timestamp can still match, for example within one filesystem clock tick. |
-| Overlayfs | Device and inode. A copy-up can replace the reported birth time while keeping the device and inode. | A recycled file ID can still match. A mount that changes the reported device or inode on copy-up can still require re-trust. |
-| Filesystems without birth time, such as ext4 with 128-byte inodes, XFS v4, and some FUSE or NFS mounts | Device and inode. | A recycled file ID can still match. |
+| ext4 with birth time, XFS v5, btrfs, tmpfs | Device and inode, plus birth time when the inode is recycled. | A recycled inode with the same birth timestamp still matches, for example within one filesystem clock tick. |
+| Writable kernel overlayfs, such as Docker `overlay2` or rootless Podman with native overlay | Device and inode, plus the upper layer's birth time. Binding copies the entry up first, so Git's later writes keep that birth time. With the upper layer on disk, deleting and re-creating `.git` reuses the device and inode every time; the birth time is what refuses it. | The same as the upper filesystem. An upper filesystem without birth time leaves device and inode only, which a re-created `.git` reuses. |
+| Kernel overlayfs where the copy-up fails with `EROFS` (read-only mount), `EPERM` or `EACCES` (entry owned by another user) | Device and inode only. The binding records no birth time, because a later copy-up by the owner would change it. | A replacement that reuses the device and inode still matches. Nothing can replace the entry through a read-only mount, but the owner of the entry, or a writer of the backing layers, can. |
+| FUSE mounts, including fuse-overlayfs, and filesystems without birth time, such as ext4 with 128-byte inodes, XFS v4 and NFS | Device and inode, plus birth time where the filesystem reports one. | A recycled file ID still matches. If fuse-overlayfs reports a birth time that changes on copy-up, Git's first write after binding requires re-trust. |
+
+On kernel overlayfs, creating a binding (a first `bind_repository` for a scope,
+`rebind_repository` or a recreated worktree) first rewrites the access time of
+each entry it records to the value just read, at full precision, which forces a
+copy-up. The modification time is left alone, so a concurrent Git write is never
+rolled back. The write uses a descriptor reopened without following symlinks and
+checked against the entry that was read (a symlinked `.git` is written through
+its `O_PATH` descriptor, which needs Linux 5.8). A directory is copied up without
+its children, and a linked worktree's `.git` file is copied whole. Overlayfs also
+copies up the entry's ancestors, such as the checkout folder, which changes their
+birth time and ctime. A folder id observed before the binding, such as the
+destination of `git init` or a clone, is therefore compared by device and inode
+on overlayfs. The identity then records the upper layer's birth time. Comparing
+with a recorded identity never writes these entries: the cache, a saved binding,
+a cleanup handle, the source of a recreated worktree, and the new `.git` of a
+clone are all compared as they are.
 
 Ordinary Git operations such as `gc`, `repack`, fetches, commits and config
 writes keep the directories in place. Git also rewrites a worktree's
@@ -159,9 +176,11 @@ hooks or attributes retain its identity. An agent that can write the real
 Saved bindings are versioned (`REPOSITORY_BINDING_VERSION`, now 3). A record of any
 other version, including one saved before file ids existed, decodes but is refused
 by `with_repository_binding` with `RepositoryChanged` asking to trust the
-repository again; it is never rebound silently. A version 3 binding that already
-recorded an overlayfs birth time also requires re-trust once because the recorded
-identity differs. `rebind_repository` is the only way
+repository again; it is never rebound silently. A version 3 binding saved on
+overlayfs before bindings copied the entry up has no overlayfs flag, so it no
+longer matches and needs one explicit re-trust. Other version 3 bindings remain
+compatible.
+`rebind_repository` is the only way
 to replace an in-process identity: it is for the user's explicit "trust this
 repository" and for a repository the server itself just created in the folder (a
 clone, a recreated worktree). `bind_repository` keeps refusing a changed repository.

@@ -460,7 +460,7 @@ async fn a_saved_binding_refuses_a_reused_file_id() -> TestResult {
     let repo = Repository::new().await?;
     let identity = repo.git.bind_repository().await?.expect("repository");
     let saved = serde_json::to_value(&identity)?;
-    let birth = common::stable_fixture_birth_time(&identity.git_dir)?;
+    let birth = common::fixture_birth_time(&identity.git_dir)?;
     for entry in ["git_entry", "git_dir", "common_dir"] {
         assert_eq!(
             saved["ids"][entry].get("birth_time"),
@@ -469,9 +469,7 @@ async fn a_saved_binding_refuses_a_reused_file_id() -> TestResult {
         );
     }
     let Some((seconds, nanos)) = birth else {
-        eprintln!(
-            "Skipping birth-time comparison: the fixture filesystem has no stable birth time"
-        );
+        eprintln!("Skipping birth-time comparison: the fixture filesystem has no birth time");
         return Ok(());
     };
     // Simulate a replacement with the same paths and file IDs, within the same second.
@@ -555,16 +553,255 @@ fn fresh_process_capture(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires T3_PROBE_REPO on an overlayfs mount with a lower-layer repository"]
 async fn overlay_copy_up_keeps_binding() -> TestResult {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt, process::Command};
+
+    const CHILD_ROOT: &str = "T3_GIT_TEST_OVERLAY_ROOT";
+    const SKIP: &str = "Skipping overlayfs binding test";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        check_overlay_binding(std::path::Path::new(&root)).await?;
+        println!("{OVERLAY_CHECKS_DONE}");
+        return Ok(());
+    }
+    // Set to make an unavailable overlay environment fail instead of skip.
+    let skip = |reason: &str| -> TestResult {
+        assert!(
+            std::env::var_os("T3_GIT_TEST_REQUIRE_OVERLAY").is_none(),
+            "{SKIP}: {reason}"
+        );
+        eprintln!("{SKIP}: {reason}");
+        Ok(())
+    };
+
+    let repo = Repository::new().await?;
+    repo.write("f", "original\n")?;
+    repo.commit("original").await?;
+    std::fs::create_dir(repo.root().join("sub"))?;
+    std::fs::create_dir(repo.root().join("fresh"))?;
+    let root = repo.temp.path().canonicalize()?;
+    // A linked checkout outside the overlay whose administrative files are read through the
+    // merged view, so an unbound worker sees the lower-layer common directory.
+    let linked = root.join("linked");
+    repo.command(&["worktree", "add", "--detach", &linked.to_string_lossy()])
+        .await?;
+    std::fs::write(
+        linked.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            root.join("merged/.git/worktrees/linked").display()
+        ),
+    )?;
+    filetime::set_file_times(
+        repo.root().join(".git"),
+        filetime::FileTime::from_unix_time(1_600_000_000, 123_456_789),
+        filetime::FileTime::from_unix_time(1_600_000_001, 987_654_321),
+    )?;
+    for name in ["upper", "work", "merged", "readonly", "empty"] {
+        std::fs::create_dir(root.join(name))?;
+    }
+
+    // Only mount inside the private namespace. The mounts disappear with the child.
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "sh",
+            "-ec",
+            r#"
+# Exit 0 when overlayfs is unavailable here and 1 for any other mount failure.
+mount_overlay() {
+    if output=$(mount -t overlay overlay -o "$1" "$2" 2>&1); then
+        return 0
+    fi
+    case "$output" in
+        *"permission denied"*|*"unknown filesystem type"*|*"Operation not permitted"*|*"not supported"*|*"wrong fs type"*|*"mount: not found"*)
+            printf '%s\n' "$output" ;;
+        *) printf '%s\n' "$output" >&2; exit 1 ;;
+    esac
+    return 2
+}
+root=$T3_GIT_TEST_OVERLAY_ROOT
+if ! reason=$(mount_overlay "lowerdir=$root/repo,upperdir=$root/upper,workdir=$root/work,userxattr" "$root/merged"); then
+    printf 'Skipping overlayfs binding test: %s\n' "$reason"
+    exit 0
+fi
+if reason=$(mount_overlay "ro,lowerdir=$root/repo:$root/empty,userxattr" "$root/readonly"); then
+    export T3_GIT_TEST_OVERLAY_READONLY=1
+else
+    printf 'Skipping the read-only overlay checks: %s\n' "$reason"
+fi
+exec "$@"
+"#,
+            "overlay-test",
+        ])
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "overlay_copy_up_keeps_binding",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ROOT, &root)
+        .env("LC_ALL", "C")
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .output();
+    let output = match output {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return skip("unshare is unavailable");
+        }
+        result => result?,
+    };
+    // Overlayfs creates its private work directory with mode 000. The namespace
+    // has ended, so let TempDir remove this fixture as well.
+    if let Err(error) = std::fs::set_permissions(
+        root.join("work/work"),
+        std::fs::Permissions::from_mode(0o700),
+    ) && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // User namespaces can be disabled, limited to zero, or denied by an LSM (for example,
+    // Ubuntu's AppArmor restriction fails the uid_map write).
+    if !output.status.success()
+        && stderr.starts_with("unshare: ")
+        && [
+            "Operation not permitted",
+            "Invalid argument",
+            "No space left on device",
+        ]
+        .iter()
+        .any(|reason| stderr.contains(reason))
+    {
+        return skip(&stderr);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    print!("{stdout}");
+    if let Some(reason) = stdout.strip_prefix(SKIP) {
+        return skip(reason.trim_start_matches(": ").trim_end());
+    }
+    // A child that ran no test also exits successfully.
+    assert!(stdout.contains(OVERLAY_CHECKS_DONE), "{stdout}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const OVERLAY_CHECKS_DONE: &str = "overlay binding checks: done";
+
+#[cfg(target_os = "linux")]
+fn run_git(dir: &std::path::Path, args: &[&str]) -> std::io::Result<()> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()?;
+    assert!(status.success(), "{args:?}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     use std::os::unix::fs::MetadataExt;
 
-    let scope = std::path::PathBuf::from(std::env::var("T3_PROBE_REPO")?);
+    let scope = root.join("merged");
+    let entry = scope.join(".git");
+    let home = root.join("home");
     let git = t3_git::Git::new(&scope);
+    let before = entry.metadata()?;
+    assert!(!root.join("upper/.git").exists());
+    let ctime = |m: &std::fs::Metadata| (m.ctime(), m.ctime_nsec());
+
+    // An unbound worker in the linked checkout keys the common directory before copy-up.
+    let linked_worker = t3_git::Git::new(root.join("linked"))
+        .with_worker_fence(&git)
+        .admit_worker()?;
+    assert!(!root.join("upper/.git").exists());
+
+    let mut wrong_destination = t3_git::FileId::directory(&scope)?;
+    wrong_destination.inode = wrong_destination.inode.wrapping_add(1);
+    let git_directory = t3_git::FileId::directory(&entry)?;
+    assert!(refused_as_changed(
+        &git.bind_cloned_repository(wrong_destination, git_directory)
+            .await
+    ));
+    let mut wrong_git_directory = git_directory;
+    wrong_git_directory.inode = wrong_git_directory.inode.wrapping_add(1);
+    assert!(refused_as_changed(
+        &git.bind_cloned_repository(t3_git::FileId::directory(&scope)?, wrong_git_directory)
+            .await
+    ));
+    assert!(
+        !root.join("upper/.git").exists(),
+        "a refused clone binding copied up .git"
+    );
+
     let binding = git.bind_repository().await?.expect("repository");
-    let saved = serde_json::to_string(&binding)?;
-    let before = binding.git_dir.metadata()?;
-    git.execute(
+    let after = entry.metadata()?;
+    assert!(root.join("upper/.git").is_dir(), "binding did not copy up");
+    assert!(!root.join("upper/.git/config").exists());
+    let timestamps = |m: &std::fs::Metadata| {
+        (
+            m.atime(),
+            m.atime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.mode(),
+        )
+    };
+    assert_eq!(timestamps(&after), timestamps(&before));
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+
+    let saved = serde_json::to_value(&binding)?;
+    let birth = filetime::FileTime::from_system_time(after.created()?);
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        assert_eq!(
+            saved["ids"][entry]["birth_time"],
+            serde_json::json!([birth.unix_seconds(), birth.nanoseconds()]),
+            "{entry}"
+        );
+    }
+
+    let bound = git.clone().with_repository_binding(binding.clone()).await?;
+    assert!(
+        bound.try_quiesce_workers().is_none(),
+        "copy-up let the fence admit cleanup beside a linked checkout's worker"
+    );
+    drop(linked_worker);
+
+    // Comparing with a recorded identity never writes it: from the cache, from a saved
+    // binding, for cleanup, or for a linked checkout that shares its common directory.
+    // The first linked cleanup copies up that checkout's own Git directory.
+    let linked = t3_git::Git::new(root.join("linked"));
+    linked.cleanup_checkout(Some(&binding), None).await?;
+    let unchanged = entry.metadata()?;
+    assert_eq!(git.bind_repository().await?, Some(binding.clone()));
+    t3_git::Git::new(scope.join("sub"))
+        .with_repository_binding(binding.clone())
+        .await?;
+    git.cleanup_checkout(None, Some(&binding)).await?;
+    linked.cleanup_checkout(Some(&binding), None).await?;
+    linked.bind_recreated_worktree(&binding).await?;
+    // Only the recorded entries are copied up, not the pointer files a binding watches.
+    let linked_admin = root.join("upper/.git/worktrees/linked");
+    assert!(linked_admin.is_dir());
+    for name in ["commondir", "gitdir"] {
+        assert!(!linked_admin.join(name).exists(), "{name} was copied up");
+    }
+    assert_eq!(
+        ctime(&entry.metadata()?),
+        ctime(&unchanged),
+        "validation wrote metadata"
+    );
+
+    for args in [
         &[
             "-c",
             "user.name=Fixture",
@@ -574,25 +811,118 @@ async fn overlay_copy_up_keeps_binding() -> TestResult {
             "--allow-empty",
             "-m",
             "copy up",
+        ][..],
+        &["gc", "--prune=now"],
+        &[
+            "fetch",
+            "--no-tags",
+            &root.join("repo").to_string_lossy(),
+            "HEAD",
         ],
-        ExecuteOptions::default(),
-    )
-    .await?;
-    let after = binding.git_dir.metadata()?;
-    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-    assert_ne!(
-        after.created()?,
-        before.created()?,
-        "fixture did not copy up"
-    );
+    ] {
+        git.execute(args, ExecuteOptions::default()).await?;
+        assert_eq!(
+            git.bind_repository().await?,
+            Some(binding.clone()),
+            "{args:?}"
+        );
+    }
 
-    assert_eq!(git.bind_repository().await?, Some(binding));
-
-    let home = tempfile::tempdir()?;
-    let output = fresh_process_capture(&scope, home.path(), &saved)?;
+    let output = fresh_process_capture(&scope, &home, &saved.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("child: bound, capture Ok("), "{stdout}");
+
+    assert_old_overlay_binding_refused(&scope, &home, saved.clone())?;
+    let mut old_without_birth_time = saved.clone();
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        old_without_birth_time["ids"][entry]
+            .as_object_mut()
+            .expect("file identity")
+            .remove("birth_time");
+    }
+    assert_old_overlay_binding_refused(&scope, &home, old_without_birth_time)?;
+
+    // `vcs.init` records a folder from the lower layer, then creating `.git` in it copies
+    // the folder up before the new repository is bound.
+    let fresh = scope.join("fresh");
+    let destination = t3_git::FileId::directory(&fresh)?;
+    std::fs::create_dir(fresh.join(".git"))?;
+    let git_directory = t3_git::FileId::directory(&fresh.join(".git"))?;
+    run_git(&fresh, &["init", "--quiet"])?;
+    t3_git::Git::new(&fresh)
+        .bind_cloned_repository(destination, git_directory)
+        .await?;
+
+    // Neither the cache nor the saved identity may accept a repository re-created at the same
+    // path or run its filter. A disk-backed upper layer usually gives the new `.git` the
+    // bound inode (the lane's 200-recycle probe); a_saved_binding_refuses_a_reused_file_id
+    // covers that case deterministically.
+    let bound_entry = entry.metadata()?;
+    std::fs::remove_dir_all(&entry)?;
+    let filter_ran = root.join("filter-ran");
+    run_git(&scope, &["init", "--quiet", "--initial-branch=replacement"])?;
+    let replacement = entry.metadata()?;
+    println!(
+        "replacement reused the device and inode: {}",
+        (replacement.dev(), replacement.ino()) == (bound_entry.dev(), bound_entry.ino())
+    );
+    run_git(
+        &scope,
+        &[
+            "config",
+            "filter.plant.clean",
+            &format!("touch '{}'; cat", filter_ran.display()),
+        ],
+    )?;
+    std::fs::write(scope.join(".gitattributes"), "f filter=plant\n")?;
+    std::fs::write(scope.join("f"), "replacement\n")?;
+    assert!(refused_as_changed(&git.bind_repository().await));
+    let output = fresh_process_capture(&scope, &home, &saved.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("child: repository changed"), "{stdout}");
+    assert!(!filter_ran.exists(), "the replacement's clean filter ran");
+
+    if std::env::var_os("T3_GIT_TEST_OVERLAY_READONLY").is_none() {
+        return Ok(());
+    }
+    let readonly_scope = root.join("readonly");
+    let readonly = t3_git::Git::new(&readonly_scope);
+    let binding = readonly
+        .bind_repository()
+        .await?
+        .expect("read-only repository");
+    let saved = serde_json::to_value(&binding)?;
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        assert!(saved["ids"][entry].get("birth_time").is_none(), "{entry}");
+    }
+    readonly.clone().with_repository_binding(binding).await?;
+    let output = fresh_process_capture(&readonly_scope, &home, &saved.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("child: bound, capture"), "{stdout}");
+    assert_old_overlay_binding_refused(&readonly_scope, &home, saved)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_old_overlay_binding_refused(
+    scope: &std::path::Path,
+    home: &std::path::Path,
+    mut saved: serde_json::Value,
+) -> TestResult {
+    // Reproduce the v3 shape from before bindings prepared the overlay entry.
+    for entry in ["git_entry", "git_dir", "common_dir"] {
+        saved["ids"][entry]
+            .as_object_mut()
+            .expect("file identity")
+            .remove("overlayfs");
+    }
+    let output = fresh_process_capture(scope, home, &saved.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("child: repository changed"), "{stdout}");
     Ok(())
 }
 

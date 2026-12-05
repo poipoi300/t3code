@@ -40,17 +40,52 @@ pub struct FileId {
     // Unix seconds and nanoseconds distinguish recycled inodes without tracking edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     birth_time: Option<(i64, u32)>,
+    // Kernel overlayfs entry recorded after its trust-time copy-up. Overlay records saved
+    // before that change lack it, so they no longer match and need one re-trust.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overlayfs: bool,
 }
 
 impl FileId {
     pub fn directory(path: &Path) -> std::io::Result<Self> {
+        Self::read_directory(path, FileIdRead::Observe)
+    }
+
+    fn read_directory(path: &Path, read: FileIdRead) -> std::io::Result<Self> {
         if !std::fs::symlink_metadata(path)?.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Expected a directory entry",
             ));
         }
-        file_id(path)
+        file_id(path, read)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileIdRead {
+    /// Read the entry as it is.
+    Observe,
+    /// Record the entry for a new binding. On overlayfs, copy it up first so later Git
+    /// writes cannot change its birth time.
+    Capture,
+    /// Read the entry to compare with a recorded identity. Never writes.
+    Verify(FileId),
+}
+
+/// Compare a folder id the caller observed before a binding. An overlayfs copy-up since
+/// then (for example, `git init` creating `.git` in it) changes only its birth time.
+fn same_observed_folder(actual: FileId, observed: FileId) -> bool {
+    if actual.overlayfs && observed.overlayfs {
+        (actual.device, actual.inode) == (observed.device, observed.inode)
+    } else {
+        actual == observed
+    }
+}
+
+impl FileIdRead {
+    fn binding(recorded: Option<FileId>) -> Self {
+        recorded.map_or(Self::Capture, Self::Verify)
     }
 }
 
@@ -59,63 +94,172 @@ fn birth_time(time: SystemTime) -> (i64, u32) {
     (time.unix_seconds(), time.nanoseconds())
 }
 
-fn file_id(path: &Path) -> std::io::Result<FileId> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(target_os = "linux")]
-        let entry = std::fs::File::from(rustix::fs::open(
-            path,
-            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?);
-        #[cfg(target_os = "linux")]
-        let metadata = entry.metadata()?;
-        #[cfg(not(target_os = "linux"))]
-        let metadata = std::fs::symlink_metadata(path)?;
+#[cfg(target_os = "linux")]
+fn is_overlayfs(fs_type: i128) -> bool {
+    fs_type == 0x794c_7630
+}
 
-        let created = metadata.created().ok();
-        #[cfg(target_os = "linux")]
-        let created = {
-            const OVERLAYFS_SUPER_MAGIC: i128 = 0x794c_7630;
-            // Copy-up can change birth time on the same inode. Query the filesystem
-            // of the entry itself, including when the entry is a symlink.
-            if created.is_some()
-                && i128::from(rustix::fs::fstatfs(&entry)?.f_type) == OVERLAYFS_SUPER_MAGIC
-            {
-                None
-            } else {
-                created
-            }
-        };
-        Ok(FileId {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            birth_time: created.map(birth_time),
-        })
+#[cfg(target_os = "linux")]
+fn copy_up_unavailable(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(error, Errno::ROFS | Errno::PERM | Errno::ACCESS)
+}
+
+#[cfg(target_os = "linux")]
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    Ok(open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_up_overlay_entry(
+    path: &Path,
+    entry: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> rustix::io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, fstat, futimens, utimensat},
+        io::Errno,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    // Rewriting the access time triggers the copy-up. The modification time is left alone,
+    // so a concurrent Git write is never rolled back.
+    let times = Timestamps {
+        last_access: Timespec {
+            tv_sec: metadata.atime(),
+            tv_nsec: metadata.atime_nsec() as _,
+        },
+        last_modification: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+    };
+    if metadata.is_symlink() {
+        // An empty path writes the O_PATH | O_NOFOLLOW link itself. Linux 5.8 and later.
+        return utimensat(entry, "", &times, AtFlags::EMPTY_PATH);
     }
-    #[cfg(windows)]
+    if !metadata.is_dir() && !metadata.is_file() {
+        return Err(Errno::INVAL);
+    }
+    // futimens needs a readable descriptor, which also works before Linux 5.8. Reopen the
+    // path and write only if it is still the entry that was read.
+    let opened = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let reopened = fstat(&opened)?;
+    if (reopened.st_dev, reopened.st_ino) != (metadata.dev(), metadata.ino()) {
+        return Err(Errno::STALE);
+    }
+    futimens(&opened, &times)
+}
+
+fn file_id(path: &Path, read: FileIdRead) -> std::io::Result<FileId> {
+    let mut actual = read_file_id(path, matches!(read, FileIdRead::Capture))?;
+    // An identity recorded without birth time, such as an overlay entry that could not be
+    // copied up, compares without it. Equality still includes the overlayfs flag.
+    if let FileIdRead::Verify(saved) = read
+        && saved.birth_time.is_none()
     {
-        use cap_fs_ext::MetadataExt;
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        };
-        // The entry itself (not a link's target), attribute access only, any sharing.
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(7)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        // Built from the handle, so the volume serial number and file index are present.
-        let metadata = cap_std::fs::Metadata::from_file(&file)?;
-        Ok(FileId {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            birth_time: metadata
-                .created()
-                .ok()
-                .map(|time| birth_time(time.into_std())),
+        actual.birth_time = None;
+    }
+    Ok(actual)
+}
+
+#[cfg(target_os = "linux")]
+fn read_file_id(path: &Path, copy_up: bool) -> std::io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let entry = open_entry(path)?;
+    let overlayfs = is_overlayfs(i128::from(rustix::fs::fstatfs(&entry)?.f_type));
+    let mut metadata = entry.metadata()?;
+    let created = if copy_up && overlayfs {
+        match copy_up_overlay_entry(path, &entry, &metadata) {
+            Ok(()) => {
+                metadata = entry.metadata()?;
+                metadata.created().ok()
+            }
+            // A read-only mount cannot copy up, and an entry owned by someone else can still
+            // be copied up by its owner later, so neither can keep a stable birth time.
+            Err(error) if copy_up_unavailable(error) => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        metadata.created().ok()
+    };
+    Ok(FileId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        birth_time: created.map(birth_time),
+        overlayfs,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_file_id(path: &Path, _copy_up: bool) -> std::io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(FileId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        birth_time: metadata.created().ok().map(birth_time),
+        overlayfs: false,
+    })
+}
+
+#[cfg(windows)]
+fn read_file_id(path: &Path, _copy_up: bool) -> std::io::Result<FileId> {
+    use cap_fs_ext::MetadataExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    // The entry itself (not a link's target), attribute access only, any sharing.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // Built from the handle, so the volume serial number and file index are present.
+    let metadata = cap_std::fs::Metadata::from_file(&file)?;
+    Ok(FileId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        birth_time: metadata
+            .created()
+            .ok()
+            .map(|time| birth_time(time.into_std())),
+        overlayfs: false,
+    })
+}
+
+impl RepositoryIds {
+    fn read(
+        entry: &Path,
+        admin: &Path,
+        common: &Path,
+        recorded: Option<Self>,
+        recorded_common: Option<FileId>,
+    ) -> std::io::Result<Self> {
+        let recorded_common = recorded.map(|ids| ids.common_dir).or(recorded_common);
+        Ok(Self {
+            git_entry: file_id(
+                entry,
+                FileIdRead::binding(recorded.map(|ids| ids.git_entry)),
+            )?,
+            git_dir: FileId::read_directory(
+                admin,
+                FileIdRead::binding(recorded.map(|ids| ids.git_dir)),
+            )?,
+            common_dir: FileId::read_directory(common, FileIdRead::binding(recorded_common))?,
         })
     }
 }
@@ -125,6 +269,15 @@ enum Marker {
     Missing,
     Directory(PathBuf, FileId),
     File(Vec<u8>, PathBuf, FileId),
+}
+
+impl Marker {
+    fn file_id(&self) -> Option<FileId> {
+        match self {
+            Self::Missing => None,
+            Self::Directory(_, id) | Self::File(_, _, id) => Some(*id),
+        }
+    }
 }
 
 pub(crate) struct BoundRepository {
@@ -140,11 +293,11 @@ fn changed(path: &Path, detail: &'static str) -> GitError {
     }
 }
 
-fn marker(path: &Path) -> Result<Marker, GitError> {
+fn marker(path: &Path, read: FileIdRead) -> Result<Marker, GitError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(Marker::Directory(
             std::fs::canonicalize(path)?,
-            file_id(path)?,
+            file_id(path, read)?,
         )),
         Ok(metadata) if metadata.len() <= 16_384 && std::fs::metadata(path)?.is_file() => {
             let mut bytes = Vec::new();
@@ -157,7 +310,7 @@ fn marker(path: &Path) -> Result<Marker, GitError> {
             Ok(Marker::File(
                 bytes,
                 std::fs::canonicalize(path)?,
-                file_id(path)?,
+                file_id(path, read)?,
             ))
         }
         Ok(_) => Err(changed(
@@ -178,14 +331,23 @@ impl BoundRepository {
         let mut markers = BTreeMap::new();
         for directory in scope.ancestors() {
             let path = directory.join(".git");
-            markers.insert(path.clone(), marker(&path)?);
-            if directory == identity.top_level {
+            let top_level = directory == identity.top_level;
+            // The top-level entry is part of the recorded identity, so it is only compared.
+            let read = if top_level {
+                identity
+                    .ids
+                    .map_or(FileIdRead::Observe, |ids| FileIdRead::Verify(ids.git_entry))
+            } else {
+                FileIdRead::Observe
+            };
+            markers.insert(path.clone(), marker(&path, read)?);
+            if top_level {
                 break;
             }
         }
         for name in ["commondir", "gitdir"] {
             let path = identity.git_dir.join(name);
-            markers.insert(path.clone(), marker(&path)?);
+            markers.insert(path.clone(), marker(&path, FileIdRead::Observe)?);
         }
         Ok(Self {
             identity,
@@ -217,7 +379,8 @@ impl BoundRepository {
                 (&self.identity.git_dir, ids.git_dir),
                 (&self.identity.common_dir, ids.common_dir),
             ] {
-                if file_id(path).map_err(|_| changed(path, "Recorded directory is unavailable."))?
+                if file_id(path, FileIdRead::Verify(expected))
+                    .map_err(|_| changed(path, "Recorded directory is unavailable."))?
                     != expected
                 {
                     return Err(changed(
@@ -228,7 +391,11 @@ impl BoundRepository {
             }
         }
         for (path, expected) in &self.markers {
-            if marker(path).map_err(|_| changed(path, "Repository metadata cannot be checked."))?
+            let read = expected
+                .file_id()
+                .map_or(FileIdRead::Observe, FileIdRead::Verify);
+            if marker(path, read)
+                .map_err(|_| changed(path, "Repository metadata cannot be checked."))?
                 != *expected
             {
                 return Err(changed(
@@ -279,7 +446,7 @@ pub(crate) fn pointer(path: &Path, prefix: &str) -> Result<PathBuf, GitError> {
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(changed(path, "Expected a regular repository pointer."));
     }
-    let Marker::File(bytes, actual, _) = marker(path)? else {
+    let Marker::File(bytes, actual, _) = marker(path, FileIdRead::Observe)? else {
         return Err(changed(path, "Repository pointer is missing."));
     };
     let value = std::str::from_utf8(&bytes)
@@ -318,11 +485,13 @@ impl Git {
         if source.is_some() && admin.parent() != Some(common.join("worktrees").as_path()) {
             return Err(changed(&root, "Unregistered worktree directory."));
         }
-        let ids = RepositoryIds {
-            git_entry: file_id(&marker_path)?,
-            git_dir: FileId::directory(&admin)?,
-            common_dir: FileId::directory(&common)?,
-        };
+        let ids = RepositoryIds::read(
+            &marker_path,
+            &admin,
+            &common,
+            recorded.and_then(|saved| saved.ids),
+            source.and_then(|saved| saved.ids.map(|ids| ids.common_dir)),
+        )?;
         let identity = RepositoryBinding {
             version: REPOSITORY_BINDING_VERSION,
             top_level: root.clone(),
@@ -351,7 +520,10 @@ impl Git {
                     "The worktree registration does not match its checkout.",
                 ));
             }
-        } else if !matches!(marker(&admin.join("commondir"))?, Marker::Missing) {
+        } else if !matches!(
+            marker(&admin.join("commondir"), FileIdRead::Observe)?,
+            Marker::Missing
+        ) {
             return Err(changed(
                 &root,
                 "The project Git directory redirects its common directory.",
@@ -399,18 +571,21 @@ impl Git {
         let modules = parent.git_dir.join("modules");
         if !directory.starts_with(&modules)
             || directory == modules
-            || !matches!(marker(&directory.join("commondir"))?, Marker::Missing)
+            || !matches!(
+                marker(&directory.join("commondir"), FileIdRead::Observe)?,
+                Marker::Missing
+            )
         {
             return Err(changed(&directory, "Unregistered submodule store."));
         }
-        let dir_id = FileId::directory(&directory)?;
+        let dir_id = FileId::read_directory(&directory, FileIdRead::Capture)?;
         let identity = RepositoryBinding {
             version: REPOSITORY_BINDING_VERSION,
             top_level: root.clone(),
             git_dir: directory.clone(),
             common_dir: directory.clone(),
             ids: Some(RepositoryIds {
-                git_entry: file_id(&entry)?,
+                git_entry: file_id(&entry, FileIdRead::Capture)?,
                 git_dir: dir_id,
                 common_dir: dir_id,
             }),
@@ -677,11 +852,66 @@ impl Git {
         let top_level = std::fs::canonicalize(top_level)?;
         let git_dir = std::fs::canonicalize(git_dir)?;
         let common_dir = std::fs::canonicalize(common_dir)?;
-        let ids = RepositoryIds {
-            git_entry: file_id(&top_level.join(".git"))?,
-            git_dir: file_id(&git_dir)?,
-            common_dir: file_id(&common_dir)?,
+        let invalid_clone = || {
+            changed(
+                self.cwd(),
+                "The clone no longer has the verified repository identity.",
+            )
         };
+        let invalid_worktree = || {
+            changed(
+                self.cwd(),
+                "The recreated checkout does not belong to the recorded project repository.",
+            )
+        };
+        // Check paths before reading ids, which can copy up overlay entries.
+        if let Some((destination, _)) = cloned
+            && (crate::core::git_path(&resolved) != crate::core::git_path(&key)
+                || !same_observed_folder(FileId::directory(&resolved)?, destination)
+                || top_level != resolved
+                || git_dir != resolved.join(".git")
+                || common_dir != git_dir)
+        {
+            return Err(invalid_clone());
+        }
+        if let Some(source) = recreated_from
+            && (source.version != REPOSITORY_BINDING_VERSION
+                || source.ids.is_none()
+                || top_level != resolved
+                || git_dir == common_dir
+                || common_dir != source.common_dir)
+        {
+            return Err(invalid_worktree());
+        }
+        // The caller observed a clone's new `.git`, so it is compared rather than captured,
+        // and a refused clone is never written.
+        let recorded = cloned
+            .map(|(_, git_directory)| RepositoryIds {
+                git_entry: git_directory,
+                git_dir: git_directory,
+                common_dir: git_directory,
+            })
+            .or_else(|| {
+                expected
+                    .or_else(|| cached.map(|binding| &binding.identity))
+                    .and_then(|identity| identity.ids)
+            });
+        let source_common = recreated_from.and_then(|source| source.ids.map(|ids| ids.common_dir));
+        let ids = RepositoryIds::read(
+            &top_level.join(".git"),
+            &git_dir,
+            &common_dir,
+            recorded,
+            source_common,
+        )?;
+        if let Some((_, git_directory)) = cloned
+            && (ids.git_entry != git_directory || ids.git_dir != git_directory)
+        {
+            return Err(invalid_clone());
+        }
+        if source_common.is_some_and(|source_common| ids.common_dir != source_common) {
+            return Err(invalid_worktree());
+        }
         let identity = RepositoryBinding {
             version: REPOSITORY_BINDING_VERSION,
             top_level,
@@ -689,34 +919,6 @@ impl Git {
             common_dir,
             ids: Some(ids),
         };
-        if let Some((destination, git_directory)) = cloned
-            && (crate::core::git_path(&resolved) != crate::core::git_path(&key)
-                || FileId::directory(&resolved)? != destination
-                || identity.top_level != resolved
-                || identity.git_dir != resolved.join(".git")
-                || identity.common_dir != identity.git_dir
-                || ids.git_entry != git_directory
-                || ids.git_dir != git_directory)
-        {
-            return Err(changed(
-                self.cwd(),
-                "The clone no longer has the verified repository identity.",
-            ));
-        }
-        if let Some(source) = recreated_from
-            && (source.version != REPOSITORY_BINDING_VERSION
-                || source.ids.is_none()
-                || identity.top_level != resolved
-                || identity.git_dir == identity.common_dir
-                || identity.common_dir != source.common_dir
-                || identity.ids.as_ref().map(|ids| ids.common_dir)
-                    != source.ids.as_ref().map(|ids| ids.common_dir))
-        {
-            return Err(changed(
-                self.cwd(),
-                "The recreated checkout does not belong to the recorded project repository.",
-            ));
-        }
         if expected.is_some_and(|expected| *expected != identity)
             || cached.is_some_and(|cached| cached.identity != identity)
         {
@@ -744,7 +946,7 @@ impl Git {
         binding.validate(self.cwd()).await?;
         let mut bindings = bindings().lock().await;
         if let Some((destination, _)) = cloned
-            && FileId::directory(&resolved)? != destination
+            && !same_observed_folder(FileId::directory(&resolved)?, destination)
         {
             return Err(changed(
                 self.cwd(),
@@ -778,8 +980,186 @@ impl Git {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::file_id;
+    use super::{
+        FileId, FileIdRead, copy_up_overlay_entry, copy_up_unavailable, file_id, is_overlayfs,
+        open_entry, same_observed_folder,
+    };
+    use filetime::FileTime;
     use std::os::unix::fs::{MetadataExt, symlink};
+
+    const READ: (i64, u32) = (1_600_000_000, 123_456_789);
+    const LATER: (i64, u32) = (1_700_000_000, 987_654_321);
+
+    fn at((seconds, nanos): (i64, u32)) -> FileTime {
+        FileTime::from_unix_time(seconds, nanos)
+    }
+
+    fn times(m: &std::fs::Metadata) -> ((i64, i64), (i64, i64)) {
+        ((m.atime(), m.atime_nsec()), (m.mtime(), m.mtime_nsec()))
+    }
+
+    const fn pair((seconds, nanos): (i64, u32)) -> (i64, i64) {
+        (seconds, nanos as i64)
+    }
+
+    #[test]
+    fn only_kernel_overlayfs_needs_copy_up() {
+        assert!(is_overlayfs(0x794c_7630));
+        for other in [0x0000_ef53, 0x0102_1994, 0x6573_5546, 0x794c_7631] {
+            assert!(!is_overlayfs(other), "filesystem magic {other:#x}");
+        }
+    }
+
+    #[test]
+    fn only_read_only_or_permission_errors_allow_overlay_fallback() {
+        use rustix::io::Errno;
+
+        for error in [Errno::ROFS, Errno::PERM, Errno::ACCESS] {
+            assert!(copy_up_unavailable(error), "{error}");
+        }
+        for error in [
+            Errno::INVAL,
+            Errno::IO,
+            Errno::NOENT,
+            Errno::OPNOTSUPP,
+            Errno::STALE,
+        ] {
+            assert!(!copy_up_unavailable(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn observed_overlay_folders_compare_without_birth_time() {
+        let id = |inode, birth_time, overlayfs| FileId {
+            device: 1,
+            inode,
+            birth_time,
+            overlayfs,
+        };
+        assert!(same_observed_folder(
+            id(7, Some((2, 0)), true),
+            id(7, Some((1, 0)), true)
+        ));
+        assert!(!same_observed_folder(
+            id(8, Some((2, 0)), true),
+            id(7, Some((2, 0)), true)
+        ));
+        assert!(!same_observed_folder(
+            id(7, Some((2, 0)), false),
+            id(7, Some((1, 0)), false)
+        ));
+        assert!(!same_observed_folder(
+            id(7, Some((1, 0)), false),
+            id(7, Some((1, 0)), true)
+        ));
+    }
+
+    #[test]
+    fn copy_up_restores_the_exact_access_time_and_keeps_a_newer_write() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("file");
+        let directory = temp.path().join("directory");
+        std::fs::write(&file, "")?;
+        std::fs::create_dir(&directory)?;
+        for entry in [file, directory] {
+            filetime::set_file_times(&entry, at(READ), at(READ))?;
+            let read = entry.symlink_metadata()?;
+            // Git writes between the read and the copy-up.
+            filetime::set_file_times(&entry, at(LATER), at(LATER))?;
+
+            copy_up_overlay_entry(&entry, &open_entry(&entry)?, &read)?;
+
+            assert_eq!(
+                times(&entry.symlink_metadata()?),
+                (pair(READ), pair(LATER)),
+                "{}",
+                entry.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_up_writes_a_symlink_itself_even_after_a_rename() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        let moved = temp.path().join("moved");
+        std::fs::write(&target, "")?;
+        symlink(&target, &link)?;
+        filetime::set_symlink_file_times(&link, at(READ), at(READ))?;
+        let entry = open_entry(&link)?;
+        let read = link.symlink_metadata()?;
+        filetime::set_symlink_file_times(&link, at(LATER), at(LATER))?;
+        std::fs::rename(&link, &moved)?;
+        std::fs::write(&link, "replacement")?;
+        let target_before = target.metadata()?;
+        let replacement_before = link.symlink_metadata()?;
+
+        copy_up_overlay_entry(&link, &entry, &read)?;
+
+        assert_eq!(times(&moved.symlink_metadata()?), (pair(READ), pair(LATER)));
+        assert_eq!(times(&target.metadata()?), times(&target_before));
+        assert_eq!(times(&link.symlink_metadata()?), times(&replacement_before));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_up_never_opens_a_special_file() -> std::io::Result<()> {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let temp = tempfile::tempdir()?;
+        let fifo = temp.path().join("fifo");
+        mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+        let read = fifo.symlink_metadata()?;
+        assert_eq!(
+            copy_up_overlay_entry(&fifo, &open_entry(&fifo)?, &read),
+            Err(rustix::io::Errno::INVAL)
+        );
+        assert_eq!(times(&fifo.symlink_metadata()?), times(&read));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_up_never_opens_a_symlink_swapped_in_after_the_read() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("entry");
+        let target = temp.path().join("target");
+        std::fs::write(&path, "")?;
+        std::fs::write(&target, "")?;
+        let entry = open_entry(&path)?;
+        let read = entry.metadata()?;
+        std::fs::remove_file(&path)?;
+        symlink(&target, &path)?;
+        let target_before = target.metadata()?;
+
+        assert_eq!(
+            copy_up_overlay_entry(&path, &entry, &read),
+            Err(rustix::io::Errno::LOOP)
+        );
+        assert_eq!(times(&target.metadata()?), times(&target_before));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_up_refuses_an_entry_replaced_after_it_was_read() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("entry");
+        let moved = temp.path().join("moved");
+        std::fs::write(&path, "")?;
+        let entry = open_entry(&path)?;
+        std::fs::rename(&path, &moved)?;
+        std::fs::write(&path, "replacement")?;
+        let (moved_before, replacement_before) = (moved.metadata()?, path.metadata()?);
+
+        assert_eq!(
+            copy_up_overlay_entry(&path, &entry, &entry.metadata()?),
+            Err(rustix::io::Errno::STALE)
+        );
+        assert_eq!(times(&moved.metadata()?), times(&moved_before));
+        assert_eq!(times(&path.metadata()?), times(&replacement_before));
+        Ok(())
+    }
 
     #[test]
     fn file_id_uses_the_symlink_entry() -> std::io::Result<()> {
@@ -789,10 +1169,10 @@ mod tests {
         std::fs::write(&target, "")?;
         symlink(&target, &link)?;
 
-        let id = file_id(&link)?;
+        let id = file_id(&link, FileIdRead::Observe)?;
         let metadata = link.symlink_metadata()?;
         assert_eq!((id.device, id.inode), (metadata.dev(), metadata.ino()));
-        assert_ne!(id, file_id(&target)?);
+        assert_ne!(id, file_id(&target, FileIdRead::Observe)?);
         Ok(())
     }
 }
