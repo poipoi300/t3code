@@ -985,6 +985,56 @@ async fn a_binding_saved_in_the_earlier_format_is_refused_not_rebound() -> TestR
     Ok(())
 }
 
+/// Only an overlay entry that could not be copied up is recorded without birth time. A
+/// current record that lacks the birth time this filesystem reports, such as version 2 ids
+/// labelled version 3, would otherwise downgrade the check to device and inode.
+#[tokio::test]
+async fn a_current_binding_without_the_reported_birth_time_is_refused() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.commit("root").await?;
+    let identity = repo.git.bind_repository().await?.expect("repository");
+    if common::fixture_birth_time(&identity.git_dir)?.is_none() {
+        eprintln!("Skipping: the fixture filesystem has no birth time");
+        return Ok(());
+    }
+    let saved = serde_json::to_value(&identity)?;
+    if saved["ids"]["git_dir"].get("overlayfs").is_some() {
+        // That is the record of a failed copy-up, which overlay_copy_up_keeps_binding covers.
+        eprintln!("Skipping: the fixture is on kernel overlayfs");
+        return Ok(());
+    }
+    let all = ["git_entry", "git_dir", "common_dir"];
+    for stripped in [&all[..1], &all[1..2], &all[2..], &all[..]] {
+        let mut record = saved.clone();
+        for entry in stripped {
+            record["ids"][entry]
+                .as_object_mut()
+                .expect("file identity")
+                .remove("birth_time");
+        }
+        let record: t3_git::RepositoryBinding = serde_json::from_value(record)?;
+        assert_eq!(record.version, t3_git::REPOSITORY_BINDING_VERSION);
+        let bound = repo
+            .git
+            .clone()
+            .with_repository_binding(record.clone())
+            .await;
+        assert!(
+            refused_as_changed(&bound),
+            "{stripped:?}: {:?}",
+            bound.map(|_| ())
+        );
+        let cleanup = repo.git.cleanup_checkout(None, Some(&record)).await;
+        assert!(
+            refused_as_changed(&cleanup),
+            "{stripped:?}: {:?}",
+            cleanup.map(|_| ())
+        );
+    }
+    repo.git.with_repository_binding(identity).await?;
+    Ok(())
+}
+
 /// Re-review 4 F5: a repository planted at a submodule path is not run by the automatic status
 /// reads, which still report the submodule's changed commit.
 #[tokio::test]

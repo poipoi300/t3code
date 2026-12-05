@@ -163,9 +163,11 @@ fn copy_up_overlay_entry(
 
 fn file_id(path: &Path, read: FileIdRead) -> std::io::Result<FileId> {
     let mut actual = read_file_id(path, matches!(read, FileIdRead::Capture))?;
-    // An identity recorded without birth time, such as an overlay entry that could not be
-    // copied up, compares without it. Equality still includes the overlayfs flag.
+    // Only an overlay entry that could not be copied up is recorded without birth time, and
+    // it compares without it. Any other record must match the birth time the filesystem
+    // reports. A live entry on another filesystem still differs in the overlayfs flag.
     if let FileIdRead::Verify(saved) = read
+        && saved.overlayfs
         && saved.birth_time.is_none()
     {
         actual.birth_time = None;
