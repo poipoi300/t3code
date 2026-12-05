@@ -969,10 +969,15 @@ impl SavedRepositoryBindings for crate::adapters::orchestration::OrchestrationAd
 }
 
 #[cfg(feature = "local-services")]
+pub(crate) fn unreadable_saved_bindings() -> Error {
+    error(saved_bindings_error("read"), "repository-bindings")
+}
+
+#[cfg(feature = "local-services")]
 fn saved_bindings_error(action: &str) -> GitError {
     t3_git::CommandError {
         operation: "repository-bindings".into(),
-        command: "git".into(),
+        command: "repository-bindings".into(),
         cwd: String::new(),
         argument_count: 0,
         exit_code: None,
@@ -1552,6 +1557,27 @@ pub mod vcs {
             assert_eq!(mapped.operation, REPOSITORY_CHANGED_OPERATION);
             assert!(broadcaster.refresh_branch_status(&changed).await.is_err());
             broadcaster.shutdown().await;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "local-services"))]
+mod unreadable_saved_bindings_tests {
+    /// `vcs.trustRepository` reports a failed read of the saved bindings with this error: it
+    /// names the file and claims no Git command.
+    #[test]
+    fn names_the_bindings_file_and_no_git_command() {
+        match super::unreadable_saved_bindings() {
+            super::Error::Git(error) => {
+                assert_eq!(error.operation, "repository-bindings");
+                assert_eq!(error.command, "repository-bindings");
+                assert_eq!(error.cwd, "");
+                assert_eq!(
+                    error.detail,
+                    "The saved repository bindings file (repository-bindings.json) could not be read."
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 }

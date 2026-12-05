@@ -1168,6 +1168,7 @@ async fn unreadable_saved_bindings_are_reported_as_a_file_error() {
     );
     assert_eq!(error["_tag"], "GitCommandError", "{error}");
     assert_eq!(error["operation"], "repository-bindings", "{error}");
+    assert_eq!(error["command"], "repository-bindings", "{error}");
     assert_eq!(
         error["detail"],
         "The saved repository bindings file (repository-bindings.json) could not be read.",

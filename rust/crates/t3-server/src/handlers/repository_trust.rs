@@ -43,7 +43,7 @@ mod live {
     use super::*;
     use crate::{
         adapters::{
-            git::{Error, GitAdapter, command_error},
+            git::{Error, GitAdapter, command_error, unreadable_saved_bindings},
             orchestration::OrchestrationAdapter,
         },
         registry::Failure,
@@ -89,7 +89,7 @@ mod live {
                 .repository_binding(folder)
                 .await
                 .map(Option::flatten)
-                .map_err(|_| refused("T3 Code cannot read its saved repository bindings."))
+                .map_err(|_| git_error(unreadable_saved_bindings()))
         }
 
         async fn trust(
