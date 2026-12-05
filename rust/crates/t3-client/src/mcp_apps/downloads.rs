@@ -34,7 +34,7 @@ pub fn safe_file_name(name: &str) -> String {
     // separates a letter from its accent where one character can hold both.
     let mapped: String = name
         .nfc()
-        .filter(|&c| !invisible(c))
+        .filter(|&c| !crate::view_logic::is_invisible_format(c))
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || "/\\:*?\"<>|".contains(c) {
                 '-'
@@ -69,15 +69,6 @@ pub fn safe_file_name(name: &str) -> String {
         trimmed.to_owned()
     };
     fit(&name)
-}
-
-/// Characters that change how a name reads without being seen: bidi controls (which can show an
-/// executable's name ending in `.pdf`), zero-width marks and the byte-order mark.
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
-    )
 }
 
 /// `name` cut to [`MAX_SAVED_NAME_BYTES`] at a grapheme boundary, keeping a short extension.

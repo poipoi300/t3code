@@ -31,6 +31,8 @@ fn a_saved_name_cannot_leave_its_folder_hide_or_reorder_its_extension() {
         // Bidi overrides would show `invoiceexe.pdf` for an executable.
         ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
         ("x\u{2066}y\u{2069}\u{200F}\u{200B}\u{FEFF}\u{061C}z", "xyz"),
+        // A soft hyphen draws nothing mid-word.
+        ("soft\u{00AD}hyphen.exe", "softhyphen.exe"),
         (".bashrc", "bashrc"),
         ("..", "download"),
         (".", "download"),

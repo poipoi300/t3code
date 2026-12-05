@@ -17,6 +17,22 @@ pub mod session;
 #[path = "view_logic/shell.rs"]
 pub mod shell;
 
+/// Characters that change how remote text reads without being seen: bidi marks, embeddings,
+/// overrides and isolates (which can show an executable's name ending in `.pdf`), zero-width
+/// marks and joiners, the word joiner and invisible operators, the soft hyphen and the
+/// byte-order mark. Text a remote party chose drops them before it is shown or saved.
+pub(crate) fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 pub(crate) fn is_js_whitespace(ch: char) -> bool {
     matches!(ch, '\u{0009}'..='\u{000d}' | ' ' | '\u{00a0}' | '\u{1680}'
         | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'

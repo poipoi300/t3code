@@ -148,13 +148,10 @@ fn count(number: &WireNumber) -> u64 {
     }
 }
 
-/// Characters that can reorder or hide what a reader sees (bidirectional overrides and
-/// isolates, zero-width joiners used to disguise text), and controls other than a line break.
+/// Characters that can reorder or hide what a reader sees
+/// ([`crate::view_logic::is_invisible_format`]), and controls other than a line break.
 fn unsafe_char(c: char, keep_newlines: bool) -> bool {
-    matches!(
-        c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}'
-    ) || (c.is_control() && !(keep_newlines && c == '\n'))
+    crate::view_logic::is_invisible_format(c) || (c.is_control() && !(keep_newlines && c == '\n'))
 }
 
 /// `text` with unsafe characters removed (controls become spaces) and cut to `limit` bytes at a
@@ -163,7 +160,12 @@ pub fn bound_text(text: &str, limit: usize, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(text.len().min(limit + 3));
     let mut cut = false;
     for c in text.chars() {
-        let c = if c == '\r' { '\n' } else { c };
+        // Carriage returns and Unicode line and paragraph separators break a line as `\n` does.
+        let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
+            '\n'
+        } else {
+            c
+        };
         let c = if unsafe_char(c, keep_newlines) {
             if c.is_control() { ' ' } else { continue }
         } else {
@@ -574,6 +576,17 @@ mod tests {
             release_url(Some("1.0.0/../../evil"), None).as_deref(),
             Some("https://github.com/pingdotgg/t3code/releases/tag/v1.0.0%2F..%2F..%2Fevil")
         );
+    }
+
+    #[test]
+    fn invisible_and_separator_characters_are_removed() {
+        // Arabic letter mark, word joiner, soft hyphen: invisible. Line and paragraph
+        // separators break a line as `\n` does.
+        assert_eq!(
+            bound_text("a\u{061C}b\u{2060}c\u{00AD}d\u{2028}e\u{2029}f", 100, false),
+            "abcd e f"
+        );
+        assert_eq!(bound_text("a\u{2028}b\u{2029}c", 100, true), "a\nb\nc");
     }
 
     #[test]
