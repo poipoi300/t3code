@@ -524,7 +524,6 @@ pub fn command_dialog_popup(
         .child(command_dialog_viewport(view()
             .app_class(tw("relative flex min-h-0 w-full min-w-0 flex-col outline-none rounded-2xl border border-contrast-foreground/10 dark:border-white/8 bg-background/80 backdrop-blur-[12px] dark:backdrop-blur-[16px] backdrop-saturate-[1.14] dark:backdrop-saturate-[1.08] shadow-[0_24px_64px_-24px_rgb(0_0_0/65%)] dark:inset-shadow-[0_1px_rgb(255_255_255/4%)] dark:shadow-[0_24px_72px_-20px_rgb(0_0_0/90%)] pointer-events-auto max-h-105 max-w-xl text-foreground"))
             .bind_motion(&popup_motion)
-            .pointer_events(move || if dialog.is_some_and(|dialog| !dialog.open.get()) { PointerEvents::None } else { PointerEvents::Auto })
             .child(children)));
     (backdrop, content)
 }
