@@ -291,3 +291,19 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::crosses_update_track;
+
+    #[test]
+    fn only_stable_and_nightly_cross() {
+        assert!(crosses_update_track("1.0.0", "1.1.0-nightly.20261201.1"));
+        assert!(crosses_update_track("1.1.0-nightly.20261201.1", "1.1.0"));
+        assert!(!crosses_update_track("1.0.0", "1.1.0"));
+        assert!(!crosses_update_track(
+            "1.0.0-preview.20261201.1",
+            "1.1.0-nightly.20261201.1"
+        ));
+    }
+}

@@ -3929,6 +3929,19 @@ impl ConnectionResolver {
                 target_version: descriptor.server_version.0.clone(),
             });
         }
+        // Only a track switch (which names its channel) may cross Stable and Nightly. The
+        // version is the one this host reports now, not one a caller read earlier.
+        if input.channel.is_none()
+            && crate::composition::server_updates::crosses_update_track(
+                &descriptor.server_version.0,
+                &input.target_version.0,
+            )
+        {
+            return Err(crate::ClientError::Rejected {
+                message: "Switch tracks in About → Update track".into(),
+                detail: None,
+            });
+        }
         let capability = descriptor
             .capabilities
             .server_self_update

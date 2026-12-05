@@ -6,11 +6,12 @@
 //! (`ConnectionResolver::update_outdated_host`), then starts the environment again once the host
 //! answers with a compatible descriptor. The host repeats its own scope and policy checks.
 
+use super::server_updates::crosses_update_track;
 use super::*;
 use crate::connection::socket::PlatformSessionFactory;
 use crate::connection::{ConnectionMode, ConnectionResolver, OutdatedHostUpdateResult};
 use crate::services::updates::{OutdatedServerUpdateTarget, describe_outdated_server};
-use t3_contracts::environment::{ORCHESTRATION_PROTOCOL_VERSION, cli_release_channel};
+use t3_contracts::environment::ORCHESTRATION_PROTOCOL_VERSION;
 use t3_contracts::server::ServerSelfUpdateInput;
 
 /// What the connect screen can offer for an outdated host, read from its descriptor.
@@ -22,11 +23,6 @@ pub enum OutdatedServer {
     CrossesTrack { from: String },
     /// Already compatible (updated by hand); starting it again is enough.
     Compatible { version: String },
-}
-
-fn crosses_track(from: &str, to: &str) -> bool {
-    let (from, to) = (cli_release_channel(from), cli_release_channel(to));
-    from != to && from != "preview" && to != "preview"
 }
 
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
@@ -113,7 +109,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                     == ORCHESTRATION_PROTOCOL_VERSION
                 {
                     OutdatedServer::Compatible { version: from }
-                } else if crosses_track(&from, &target_version) {
+                } else if crosses_update_track(&from, &target_version) {
                     OutdatedServer::CrossesTrack { from }
                 } else {
                     OutdatedServer::Updatable { from }
@@ -138,14 +134,6 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             async move {
                 if !this.server_update_required(&environment) {
                     return Err(ClientError::Unsupported("outdated server update"));
-                }
-                if let Some(from) = &from_version
-                    && crosses_track(from, &target_version)
-                {
-                    return Err(ClientError::Rejected {
-                        message: "Switch tracks in About → Update track".into(),
-                        detail: None,
-                    });
                 }
                 let (identity, routes) = this.outdated_target(&environment).await?;
                 let (resolver, factory) = this.outdated_resolver();
@@ -179,21 +167,5 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
             .boxed_local(),
             || Err(ClientError::Cancelled),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::crosses_track;
-
-    #[test]
-    fn only_stable_and_nightly_cross() {
-        assert!(crosses_track("1.0.0", "1.1.0-nightly.20261201.1"));
-        assert!(crosses_track("1.1.0-nightly.20261201.1", "1.1.0"));
-        assert!(!crosses_track("1.0.0", "1.1.0"));
-        assert!(!crosses_track(
-            "1.0.0-preview.20261201.1",
-            "1.1.0-nightly.20261201.1"
-        ));
     }
 }

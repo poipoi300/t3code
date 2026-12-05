@@ -125,6 +125,18 @@ fn only_an_outdated_server_and_its_own_track_are_updated() {
         "{result:?}"
     );
     assert!(h.server.calls("server.updateServer").is_empty());
+    // A caller that has not read the host's version yet is refused all the same: the host's
+    // own descriptor decides.
+    let unread = settled(
+        &mut h.pool,
+        h.runtime
+            .update_outdated_server(&id(), "1.1.0".into(), None),
+    );
+    assert!(
+        matches!(&unread, Err(ClientError::Rejected { message, .. }) if message.contains("Switch tracks")),
+        "{unread:?}"
+    );
+    assert!(h.server.calls("server.updateServer").is_empty());
 
     let mut current = outdated("1.0.0");
     current.server.reset_descriptor();
