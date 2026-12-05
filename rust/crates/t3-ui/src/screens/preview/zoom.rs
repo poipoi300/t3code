@@ -84,20 +84,27 @@ pub(crate) fn wheel_zoom(zoom: f32, delta_y: f32) -> f32 {
 /// TS `ZoomableImageHandle`: lets the dialog around the image ask it to pan with an arrow key
 /// before the key steps through a gallery.
 #[derive(Clone, Default)]
-pub(crate) struct ZoomHandle(Rc<RefCell<Option<PanKey>>>);
+pub(crate) struct ZoomHandle(Rc<RefCell<Option<Rc<ZoomViewport>>>>);
 
-/// Pans the zoomed image along an arrow key, saying whether it took the key.
-type PanKey = Rc<dyn Fn(&str) -> bool>;
+struct ZoomViewport {
+    focused: Cell<bool>,
+    /// Pans the zoomed image along an arrow key, saying whether it took the key.
+    pan: Box<dyn Fn(&str) -> bool>,
+}
 
 impl ZoomHandle {
-    pub(crate) fn clear(&self) {
-        *self.0.borrow_mut() = None;
+    /// Drops the old viewport and reports whether it held keyboard focus.
+    pub(crate) fn clear(&self) -> bool {
+        self.0
+            .borrow_mut()
+            .take()
+            .is_some_and(|viewport| viewport.focused.get())
     }
 
     /// TS `pan`: whether the zoomed image took `key` (an arrow it can pan along).
     pub(crate) fn pan(&self, key: &str) -> bool {
-        let pan = self.0.borrow().clone();
-        pan.is_some_and(|pan| pan(key))
+        let viewport = self.0.borrow().clone();
+        viewport.is_some_and(|viewport| (viewport.pan)(key))
     }
 }
 
@@ -183,7 +190,7 @@ pub(crate) fn zoomable_image(
     };
     // TS `pan`: 40 points along an arrow, only while zoomed, and never a horizontal arrow when
     // nothing overflows that way (it steps the gallery instead).
-    *handle.0.borrow_mut() = Some(Rc::new({
+    let pan = Box::new({
         let (offsets, scroll_to) = (offsets.clone(), scroll_to.clone());
         move |key: &str| {
             if zoom.get_untracked() <= 1.0 {
@@ -206,7 +213,13 @@ pub(crate) fn zoomable_image(
             scroll_to(target);
             true
         }
-    }));
+    });
+    let viewport = Rc::new(ZoomViewport {
+        focused: Cell::new(false),
+        pan,
+    });
+    *handle.0.borrow_mut() = Some(viewport.clone());
+    let on_focus = viewport.clone();
     // NSH has no live region (TS `aria-live`): the zoom is announced as it changes.
     effect(move || {
         let percent = (zoom.get() * 100.0).round() as i64;
@@ -235,6 +248,8 @@ pub(crate) fn zoomable_image(
         .test_id("zoomable-viewport")
         .element_ref(&frame)
         .focusable(true)
+        .on_focus(move || on_focus.focused.set(true))
+        .on_blur(move || viewport.focused.set(false))
         .app_class(crate::theme::tw(
             "overflow-hidden rounded-lg bg-background ring-1 ring-border/70",
         ))

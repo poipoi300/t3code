@@ -16,13 +16,13 @@ use t3_client::{
 
 use crate::{
     i18n::{Text, t},
-    screens::panel::file_formats::raster_info,
+    screens::{panel::file_formats::raster_info, preview::zoom::ZoomHandle},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
         dialog::{
-            DialogState, PopupOptions, Variant, dialog, dialog_close_with_ref, dialog_popup,
-            dialog_title,
+            DialogState, PopupOptions, Variant, dialog, dialog_close_with_ref,
+            dialog_popup_with_surface, dialog_title,
         },
         icon::Icon,
     },
@@ -51,6 +51,7 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
     dialog(signal(false), move |dialog| {
         let offset = signal(0_i64);
         let close_ref = element_ref();
+        let popup_ref = element_ref();
         effect(move || {
             if request.with(Option::is_some) {
                 offset.set(0);
@@ -62,20 +63,44 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
                 request.set(None);
             }
         });
-        dialog_popup(
+        dialog_popup_with_surface(
             dialog,
             PopupOptions {
                 variant: Variant::Media,
                 show_close_button: false,
                 bottom_stick_on_mobile: false,
                 initial_focus: Some(close_ref),
+                popup_ref: Some(popup_ref),
                 ..Default::default()
             },
-            move || {
-                dynamic(move || {
-                    let request = request.get()?;
-                    Some(untracked(|| gallery(dialog, close_ref, request, offset)))
-                })
+            move |popup| {
+                let zoom = ZoomHandle::default();
+                let pan = zoom.clone();
+                popup
+                    .focusable(true)
+                    .on_key_down(move |event: &nsh_core::KeyEvent| {
+                        let Some(count) = request.with_untracked(|request| {
+                            request.as_ref().map(|request| request.images.len())
+                        }) else {
+                            return;
+                        };
+                        // TS: a zoomed image pans with the arrows before the gallery steps.
+                        if pan.pan(event.key.as_ref()) || count <= 1 {
+                            return;
+                        }
+                        let by = match event.key.as_ref() {
+                            "ArrowLeft" => -1,
+                            "ArrowRight" => 1,
+                            _ => return,
+                        };
+                        offset.update(|offset| *offset += by);
+                    })
+                    .child(dynamic(move || {
+                        let request = request.get()?;
+                        Some(untracked(|| {
+                            gallery(dialog, close_ref, popup_ref, request, offset, zoom.clone())
+                        }))
+                    }))
             },
         )
     })
@@ -85,8 +110,10 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
 fn gallery(
     dialog: DialogState,
     close_ref: ElementRef,
+    popup_ref: ElementRef,
     request: HtmlRenderImageRequest,
     offset: Signal<i64>,
+    zoom: ZoomHandle,
 ) -> impl IntoElement {
     let count = request.images.len();
     let images = std::rc::Rc::new(request.images);
@@ -109,21 +136,8 @@ fn gallery(
     };
     let shown = images.clone();
     let captioned = images.clone();
-    let zoom = crate::screens::preview::zoom::ZoomHandle::default();
-    let pan = zoom.clone();
     view()
         .app_class(tw("relative items-center gap-2"))
-        .on_key_down(move |event: &nsh_core::KeyEvent| {
-            // TS: a zoomed image pans with the arrows before the gallery steps.
-            if pan.pan(event.key.as_ref()) || count <= 1 {
-                return;
-            }
-            match event.key.as_ref() {
-                "ArrowLeft" => step(-1),
-                "ArrowRight" => step(1),
-                _ => {}
-            }
-        })
         .child(dialog_title(dialog, || {
             Text::content("Expanded image preview".to_owned())
         }))
@@ -148,7 +162,10 @@ fn gallery(
                 .child(navigation(Icon::ChevronLeft, "Previous media", -1))
                 .child(dynamic(move || {
                     let image = shown[position.get()].clone();
-                    zoom.clear();
+                    // Base UI's restoreFocus: "popup" when the focused viewport disappears.
+                    if zoom.clear() {
+                        popup_ref.focus();
+                    }
                     let zoom = zoom.clone();
                     Some(untracked(|| picture(&image.src, &image.name, zoom)))
                 }))
@@ -167,7 +184,7 @@ fn gallery(
         )
 }
 
-fn picture(src: &str, name: &str, zoom: crate::screens::preview::zoom::ZoomHandle) -> AnyElement {
+fn picture(src: &str, name: &str, zoom: ZoomHandle) -> AnyElement {
     let Some((data, (width, height))) = drawable_image(src) else {
         // TS: `w-[min(var(--media-width),32rem)]`, `h-48`.
         return view()

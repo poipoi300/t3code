@@ -472,11 +472,12 @@ fn transition(motion: Motion, open: bool, offset: f32, backdrop: bool) -> Animat
     Animation::parallel(tracks)
 }
 
-/// RetainedWhileClosed: NSH must retain the modal layer itself through its exit animation.
-fn retained_while_closed<M: 'static, E: IntoChild<M> + 'static>(
+/// Lets a caller set the popup's focusability, listeners, and content. The modal layer
+/// stays mounted through its exit animation, like RetainedWhileClosed.
+pub(crate) fn dialog_popup_with_surface(
     state: DialogState,
     options: PopupOptions,
-    children: impl Fn() -> E + 'static,
+    render: impl Fn(nsh_core::element::View) -> nsh_core::element::View + 'static,
 ) -> impl IntoElement {
     let mounted = signal(false);
     let generation = stored(0u64);
@@ -574,7 +575,6 @@ fn retained_while_closed<M: 'static, E: IntoChild<M> + 'static>(
             ancestors.0.push(state.nested);
             provide_context(ancestors);
             let popup_ref = options.popup_ref.unwrap_or_else(element_ref);
-            let content = children();
             let popup = popup_surface(state, options, popup_ref)
                 .bind_opacity(
                     &popup_motion
@@ -582,9 +582,9 @@ fn retained_while_closed<M: 'static, E: IntoChild<M> + 'static>(
                         .mul(&nested_opacity),
                 )
                 .bind_scale(&popup_motion.value(MotionChannel::Scale))
-                .bind_translate_y(&popup_motion.value(MotionChannel::TranslateY))
-                .child(content)
-                .child((options.show_close_button && !state.alert).then(|| {
+                .bind_translate_y(&popup_motion.value(MotionChannel::TranslateY));
+            let popup =
+                render(popup).child((options.show_close_button && !state.alert).then(|| {
                     view()
                         .app_class(tw("absolute end-2 top-2"))
                         .child(dialog_close(
@@ -615,7 +615,11 @@ pub fn dialog_popup<M: 'static, E: IntoChild<M> + 'static>(
     options: PopupOptions,
     children: impl Fn() -> E + 'static,
 ) -> impl IntoElement {
-    retained_while_closed(state, options, children)
+    dialog_popup_with_surface(state, options, move |popup| {
+        popup
+            .focusable(move || state.touch.get() || pointer() == Pointer::Coarse)
+            .child(children())
+    })
 }
 
 /// Port of alert-dialog.tsx AlertDialogPopup.
@@ -800,7 +804,6 @@ fn popup_surface(
         .test_id(if state.alert { "alert-dialog-popup" } else { "dialog-popup" })
         .element_ref(&popup_ref)
         .window_drag(false)
-        .focusable(move || state.touch.get() || pointer() == Pointer::Coarse)
         .disabled(move || !state.open.get())
         .pointer_events(move || if state.open.get() { nsh_core::PointerEvents::Auto } else { nsh_core::PointerEvents::None })
         .app_class(move || {

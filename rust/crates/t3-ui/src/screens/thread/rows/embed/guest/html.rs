@@ -984,9 +984,8 @@ mod tests {
             .bounds
     }
 
-    #[test]
-    fn a_gallery_image_zooms_where_clicked_pans_with_the_arrows_and_fits_again() {
-        let mut app = Headless::start(EngineConfig {
+    fn start_gallery() -> Headless {
+        Headless::start(EngineConfig {
             ui_sets: vec![{
                 let mut registry = Registry::new();
                 registry.register::<WideImageDialog>();
@@ -1000,7 +999,12 @@ mod tests {
             },
             ..EngineConfig::new(Root::of::<WideImageDialog>())
         })
-        .expect("probe starts");
+        .expect("probe starts")
+    }
+
+    #[test]
+    fn a_gallery_image_zooms_where_clicked_pans_with_the_arrows_and_fits_again() {
+        let mut app = start_gallery();
         app.wait_for("Open gallery").expect("the page");
         app.press("role:button[Open gallery]").expect("open");
         app.wait_for("Wide (1/3)").expect("the wide image");
@@ -1064,6 +1068,54 @@ mod tests {
             .expect("step from the unavailable slide");
         app.wait_for("Wide (1/3)")
             .expect("the former image's pan handler must not consume ArrowRight");
+    }
+
+    #[test]
+    fn gallery_arrows_keep_working_when_the_focused_image_unmounts() {
+        let mut app = start_gallery();
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Wide (1/3)").expect("the first slide");
+        app.press("id:zoomable-viewport").expect("focus and zoom");
+        app.press_key("0").expect("fit the focused image");
+        app.press_key("left")
+            .expect("wrap to the unavailable slide");
+        app.wait_for("Unavailable (3/3)").expect("the last slide");
+        app.wait_for("text:/Image unavailable/").expect("fallback");
+        assert_eq!(app.screen().matches("id:zoomable-viewport"), Ok(false));
+        // Enter leaves the fallback unchanged when the popup has focus.
+        app.press_key("enter").expect("no button is activated");
+        assert!(app.screen().shows("Unavailable (3/3)"));
+        app.press_key("right")
+            .expect("wrap from the unavailable slide");
+        app.wait_for("Wide (1/3)")
+            .expect("ArrowRight still reaches the gallery");
+
+        app.press_key("right").expect("step to the second slide");
+        app.wait_for("Small (2/3)").expect("the second slide");
+        app.press("id:zoomable-viewport").expect("focus and zoom");
+        app.press_key("0").expect("fit the focused image");
+        app.press_key("right")
+            .expect("step to the unavailable slide");
+        app.wait_for("Unavailable (3/3)").expect("the last slide");
+        app.press_key("left")
+            .expect("step back from the unavailable slide");
+        app.wait_for("Small (2/3)")
+            .expect("ArrowLeft still reaches the gallery");
+    }
+
+    #[test]
+    fn gallery_arrows_keep_working_from_the_close_button_without_moving_focus() {
+        let mut app = start_gallery();
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Wide (1/3)").expect("the first slide");
+        app.press_key("left").expect("step from the close button");
+        app.wait_for("Unavailable (3/3)").expect("the last slide");
+        app.press_key("enter")
+            .expect("activate the still-focused close button");
+        app.wait_for_gone("Unavailable (3/3)", std::time::Duration::from_secs(5))
+            .expect("the close button kept focus");
     }
 
     #[component]
