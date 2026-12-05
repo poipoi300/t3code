@@ -7,6 +7,7 @@ use crate::{
     },
     thread_views::drafts::{
         DraftFormat, SavedDraftDocument, WebDraftPersistence, merge_web_states, storage_key,
+        web_has_user_content,
     },
     types::ThreadKey,
 };
@@ -670,6 +671,13 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     }
 
     pub async fn flush(&self) -> Result<bool, ClientError> {
+        self.flush_retaining_draft(None).await
+    }
+
+    pub(super) async fn flush_retaining_draft(
+        &self,
+        draft_id: Option<&str>,
+    ) -> Result<bool, ClientError> {
         let _guard = self.writing.lock().await;
         if !self.loaded.get() {
             self.reload().await?;
@@ -711,10 +719,20 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         }
         let captured = self.document.borrow().clone();
         let baseline = self.baseline.borrow().clone();
-        let local = baseline.replace_current_web_state(web_drafts::partialize_state(
-            &captured,
-            &Default::default(),
-        ))?;
+        // The stash transaction can intentionally leave an empty session on disk. Preserve
+        // that route on later saves, including in a window that did not stash the draft.
+        let state = baseline.state();
+        let retain = state["draftThreadsByThreadKey"]
+            .as_object()
+            .into_iter()
+            .flat_map(|sessions| sessions.keys())
+            .filter(|id| !web_has_user_content(&state["draftsByThreadKey"][*id]))
+            .map(String::as_str)
+            .chain(draft_id)
+            .map(str::to_owned)
+            .collect();
+        let local =
+            baseline.replace_current_web_state(web_drafts::partialize_state(&captured, &retain))?;
         let mut persistence = WebDraftPersistence::new(baseline)?;
         persistence.schedule(local.clone(), self.platform.monotonic_ms())?;
         let written = persistence

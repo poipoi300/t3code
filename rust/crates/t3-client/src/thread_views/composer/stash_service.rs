@@ -282,11 +282,31 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             state,
         }
     }
+    fn resolved_target(&self) -> ComposerTarget {
+        let ComposerTarget::Draft {
+            draft_id,
+            environment_id: None,
+        } = &self.target
+        else {
+            return self.target.clone();
+        };
+        let drafts = self.runtime.composer_drafts();
+        let document = drafts.document();
+        let environment_id = self
+            .target
+            .thread_key(&document.borrow())
+            .map(|key| key.environment);
+        ComposerTarget::Draft {
+            draft_id: draft_id.clone(),
+            environment_id,
+        }
+    }
+
     pub fn snapshot(&self) -> PromptStashSnapshot {
         let ready = self.runtime.composer_drafts().writable() && self.state.loaded.get();
         let preparing = self
             .runtime
-            .composer_attachments(&self.target)
+            .composer_attachments(&self.resolved_target())
             .ok()
             .is_some_and(|attachments| {
                 attachments
@@ -345,6 +365,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 return Err(ClientError::Cancelled);
             }
             let key = this.key()?;
+            let target = this.resolved_target();
             let drafts = this.runtime.composer_drafts();
             let captured = drafts.view_key(&key);
             let raw = drafts.document().borrow()["draftsByThreadKey"][&key].clone();
@@ -372,12 +393,11 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     menu: StashMenu::Toggle,
                 });
             }
-            let environment = this
-                .target
-                .environment()
-                .ok_or(ClientError::EnvironmentMismatch)?;
             let mut saved_files = vec![];
             for file in files {
+                let environment = target
+                    .environment()
+                    .ok_or(ClientError::EnvironmentMismatch)?;
                 if web_content::needs_reattach(file) {
                     return Err(ClientError::Rejected {
                         message: "Attach dropped files again or remove them before stashing".into(),
@@ -436,7 +456,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     let (draft_writer, mut transaction, cleanup) = drafts
                         .prepare_stash_cleanup(&key, &mut expected_draft, retry.then_some(&raw))
                         .await?;
-                    if !this.snapshot().can_stash || this.key()? != key {
+                    if !this.snapshot().can_stash
+                        || this.key()? != key
+                        || this.resolved_target() != target
+                    {
                         return Err(ClientError::Cancelled);
                     }
                     // Encoding and reading storage may both yield while the user edits the draft.
@@ -490,8 +513,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     })
                 });
             drop(draft_writer);
+            // A new draft may not have saved its session before the stash transaction.
+            let keep_draft = matches!(target, ComposerTarget::Draft { .. }).then_some(key.as_str());
             let saved = match cleared {
-                Ok(_) => drafts.flush().await.map(|_| ()),
+                Ok(_) => drafts.flush_retaining_draft(keep_draft).await.map(|_| ()),
                 Err(error) => Err(error),
             };
             let mut notices: Vec<_> = outcome
@@ -537,10 +562,11 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             .find(|entry| entry.id == id)
             .cloned()
             .ok_or(ClientError::Cancelled)?;
+        let target = self.resolved_target();
         if entry.files.as_ref().is_some_and(|files| {
             files
                 .iter()
-                .any(|file| Some(&file.environment_id) != self.target.environment())
+                .any(|file| Some(&file.environment_id) != target.environment())
         }) {
             return Err(ClientError::Rejected {
                 message: "Stashed files belong to another environment".into(),
@@ -583,7 +609,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             }
             let images = stash_images::load(&this.platform, &entry).await?;
             let drafts = this.runtime.composer_drafts();
-            if !drafts.writable() || this.key()? != key {
+            if !drafts.writable() || this.key()? != key || this.resolved_target() != target {
                 return Err(ClientError::Cancelled);
             }
             let baseline = drafts.document().borrow().clone();
@@ -594,9 +620,9 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 let draft = &baseline["draftsByThreadKey"][&key];
                 let occupied: usize = ["images", "files"].into_iter()
                     .map(|field| draft[field].as_array().map_or(0, Vec::len)).sum();
-                let reserved = this.runtime.composer_attachments(&this.target).ok()
+                let reserved = this.runtime.composer_attachments(&target).ok()
                     .map_or(0, |attachments| PROVIDER_SEND_TURN_MAX_ATTACHMENTS.saturating_sub(occupied + attachments.remaining_slots()));
-                let (mut next, overflow) = plan_restore(&this.platform, &this.target, &key, &entry, &expired, baseline.clone(), reserved)?;
+                let (mut next, overflow) = plan_restore(&this.platform, &target, &key, &entry, &expired, baseline.clone(), reserved)?;
                 unrestored_files = overflow;
                 restored_images = stash_images::restore(&mut next, &key, &entry, images, reserved);
                 drafts.update(|document| {

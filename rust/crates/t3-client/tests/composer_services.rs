@@ -3872,6 +3872,262 @@ fn a_stash_encoding_images_cancels_after_reloading_a_newer_same_thread_draft() {
     }
 }
 
+fn seed_new_thread_stash_draft<P: t3_client::platform::Platform + 'static>(
+    drafts: &ComposerDraftService<P>,
+    id: &str,
+    prompt: &str,
+) {
+    drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"][id] = json!({
+                "threadId": "reserved", "environmentId": "env", "projectId": "project",
+                "createdAt": "2025-01-01T00:00:00.000Z"
+            });
+            Ok(())
+        })
+        .unwrap();
+    drafts
+        .set_prompt_key(id, prompt.into(), prompt.len())
+        .unwrap();
+}
+
+#[test]
+fn new_thread_stash_round_trips_an_unlinked_draft_through_the_shared_stash() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let id = "unlinked-draft";
+    let target = ComposerTarget::Draft {
+        draft_id: id.into(),
+        environment_id: None,
+    };
+    let stash = runtime.prompt_stash(target.clone());
+    let thread_stash = runtime.prompt_stash(ComposerTarget::Thread(key()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts
+        .set_prompt_key(id, "Unlinked prompt".into(), 15)
+        .unwrap();
+    drafts
+        .update(|document| {
+            web_content::add_images(
+                document,
+                id,
+                &[draft_image("draft-image", "draft.gif", STASH_GIF.into())],
+                false,
+            );
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    drafts
+        .set_prompt(&key(), "Thread prompt".into(), 13)
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+
+    h.run(stash.stash_current()).unwrap();
+    let entry = thread_stash.snapshot().entries[0].clone();
+    assert_eq!(entry.prompt, "Unlinked prompt");
+    assert_eq!(entry.attachments[0].name, "draft.gif");
+    assert!(saved_window_draft(&h, id).is_none());
+    assert_eq!(
+        saved_window_draft(&h, "env:thread").unwrap()["prompt"],
+        "Thread prompt"
+    );
+
+    let reopened = stash_runtime(&h);
+    let reopened_stash = reopened.prompt_stash(target);
+    h.settle();
+    h.run(reopened_stash.restore(entry.id.clone()).unwrap())
+        .unwrap();
+    assert!(reopened_stash.snapshot().entries.is_empty());
+    let restored = saved_window_draft(&h, id).unwrap();
+    assert_eq!(restored["prompt"], "Unlinked prompt");
+    assert_eq!(restored["attachments"][0]["dataUrl"], STASH_GIF);
+}
+
+#[test]
+fn new_thread_stash_keeps_an_unmapped_session_available_for_restore() {
+    for saved_before_stash in [true, false] {
+        check_new_thread_stash_session(saved_before_stash);
+    }
+}
+
+fn check_new_thread_stash_session(saved_before_stash: bool) {
+    use t3_client::navigation::new_thread::{NewThreadView, Target};
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let id = "unmapped-draft";
+    let navigation = runtime.new_threads();
+    let stash = navigation.prompt_stash(id);
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "Keep the route");
+    if saved_before_stash {
+        flush_window_drafts(&mut h, &drafts);
+    }
+    let mut route = navigation.watch(Target::Draft(id.into()));
+    let (initial, _route) = h.run(async move { (route.next().await.unwrap(), route) });
+    assert!(matches!(initial.as_ref(), NewThreadView::Draft(_)));
+
+    h.run(stash.stash_current()).unwrap();
+    assert!(drafts.view_key(id).prompt.is_empty());
+    assert_eq!(navigation.draft_key(id).unwrap().thread.0, "reserved");
+
+    drafts
+        .set_prompt(&key(), "An unrelated edit".into(), 17)
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    assert!(
+        navigation.draft_key(id).is_some(),
+        "an ordinary flush keeps the route"
+    );
+
+    let other = stash_runtime(&h);
+    h.settle();
+    assert!(other.new_threads().draft_key(id).is_some());
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .set_prompt(&key(), "Other window".into(), 12)
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+    let reload = drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert!(
+        navigation.draft_key(id).is_some(),
+        "another window keeps the route"
+    );
+    assert_eq!(drafts.view(&key()).prompt.as_ref(), "Other window");
+
+    let entry = stash.snapshot().entries[0].clone();
+    h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    assert_eq!(drafts.view_key(id).prompt.as_ref(), "Keep the route");
+
+    drafts.set_prompt_key(id, String::new(), 0).unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    assert!(
+        navigation.draft_key(id).is_none(),
+        "ordinary clearing can prune the route"
+    );
+}
+
+#[test]
+fn new_thread_stash_restore_cancels_if_the_draft_moves_while_loading_the_entry() {
+    use t3_client::thread_views::composer::{stash_service, target::ComposerTarget};
+
+    let mut h = Harness::new("env");
+    seed_stash_entries(
+        &h,
+        json!([{"id":"parked","createdAt":"2026-01-01T00:00:00Z","prompt":"Parked prompt",
+            "attachments":[],"droppedImageNames":[]}]),
+    );
+    let held_read = Rc::new(std::cell::RefCell::new(None));
+    let runtime = t3_client::composition::ClientRuntime::new(
+        RefusingWrites {
+            inner: h.platform.clone(),
+            held_read: held_read.clone(),
+            namespace: Default::default(),
+            held_yield: Default::default(),
+        },
+        t3_client::ClientStore::default(),
+        t3_contracts::orchestration_v2::OrchestrationV2CreationSource::Web,
+        h.spawner(),
+    );
+    let id = "moving-draft";
+    let stash = runtime.prompt_stash(ComposerTarget::Draft {
+        draft_id: id.into(),
+        environment_id: None,
+    });
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "My draft");
+
+    let (release, held) = futures::channel::oneshot::channel();
+    *held_read.borrow_mut() = Some((stash_service::storage_key(), held));
+    let operation = stash.restore("parked".into()).unwrap();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    assert!(
+        held_read.borrow().is_none(),
+        "restore reached the stash read"
+    );
+    drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"][id]["environmentId"] = json!("other-env");
+            Ok(())
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    h.settle();
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Some(Err(t3_client::ClientError::Cancelled))
+    ));
+    assert_eq!(stash.snapshot().entries[0].id, "parked");
+    assert_eq!(drafts.view_key(id).prompt.as_ref(), "My draft");
+}
+
+#[test]
+fn new_thread_stash_retry_cancels_if_the_draft_moves_to_another_environment() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let id = "moving-draft";
+    let stash = runtime.prompt_stash(ComposerTarget::Draft {
+        draft_id: id.into(),
+        environment_id: None,
+    });
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "Keep this draft");
+    flush_window_drafts(&mut h, &drafts);
+    let other = stash_runtime(&h);
+    h.settle();
+
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(
+        result.try_recv().unwrap().is_none(),
+        "first transaction held"
+    );
+    drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"][id]["environmentId"] = json!("other-env");
+            Ok(())
+        })
+        .unwrap();
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .set_prompt(&key(), "Other window".into(), 12)
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+    release.send(()).unwrap();
+    h.settle();
+
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Some(Err(t3_client::ClientError::Cancelled))
+    ));
+    assert!(stash.snapshot().entries.is_empty());
+    assert_eq!(drafts.view_key(id).prompt.as_ref(), "Keep this draft");
+    assert_eq!(
+        saved_window_draft(&h, id).unwrap()["prompt"],
+        "Keep this draft"
+    );
+    assert_eq!(
+        saved_window_draft(&h, "env:thread").unwrap()["prompt"],
+        "Other window"
+    );
+}
+
 #[test]
 fn a_failed_stash_flush_keeps_a_remote_edit_to_an_unmapped_new_thread_draft() {
     use t3_client::thread_views::composer::{target::ComposerTarget, web_models};

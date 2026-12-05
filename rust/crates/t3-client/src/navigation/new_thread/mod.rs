@@ -356,6 +356,16 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
             })
             .ok()
     }
+    pub fn prompt_stash(
+        &self,
+        id: &str,
+    ) -> crate::thread_views::composer::stash_service::PromptStashSession<P> {
+        self.runtime.prompt_stash(ComposerTarget::Draft {
+            draft_id: id.into(),
+            environment_id: None,
+        })
+    }
+
     pub fn model_session(
         &self,
         id: &str,
