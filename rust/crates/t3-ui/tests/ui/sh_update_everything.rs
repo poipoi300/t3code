@@ -405,6 +405,109 @@ fn an_update_that_did_not_apply_says_so_once_per_version() {
         .expect("second notice");
 }
 
+const ARCHITECTURE_WARNING: &str = "Intel build on Apple Silicon";
+
+#[component]
+fn ArchitectureFixture() -> impl IntoElement {
+    use t3_ui::runtime::{Rt, host::Choice};
+    use t3_ui::state::{
+        nav::{Navigator, Route},
+        panels::Panels,
+    };
+
+    t3_ui::theme::install(&Default::default());
+    let store = ClientStore::default();
+    let spawn_client = spawner();
+    let server = FakeEnvironment::new("machine", spawn_client.clone());
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawn_client,
+    );
+    provide_context(Rt::new(store, Rc::new(client), Choice::Client));
+    provide_context(Navigator::new(Route::Home));
+    provide_context(Panels::new());
+
+    let state = signal(None);
+    provide_context(DesktopUpdateHandle {
+        state,
+        actions: Rc::new(FakeDesktop {
+            calls: Rc::default(),
+            state,
+        }),
+    });
+    let states = [
+        desktop_state("idle", json!({"hostArch":"arm64","appArch":"x64"})),
+        desktop_state(
+            "available",
+            json!({"hostArch":"arm64","appArch":"x64","availableVersion":"1.2.0"}),
+        ),
+        desktop_state(
+            "downloaded",
+            json!({"hostArch":"arm64","appArch":"x64","availableVersion":"1.2.0","downloadedVersion":"1.2.0"}),
+        ),
+        desktop_state("idle", json!({"hostArch":"arm64","appArch":"arm64"})),
+        desktop_state("idle", json!({"hostArch":"x64","appArch":"x64"})),
+    ];
+    for (index, next) in states.into_iter().enumerate() {
+        on_key(&format!("ctrl+shift+{}", index + 1), move |_| {
+            state.set(Some(next.clone()));
+        });
+    }
+    view()
+        .w(px(300.0))
+        .h_full()
+        .child(t3_ui::screens::sidebar::sidebar())
+}
+
+#[test]
+fn the_sidebar_warns_only_on_apple_silicon_running_the_intel_build() {
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<ArchitectureFixture>())
+    };
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.os = nsh_core::platform::Os::MacOs;
+    let mut app = Headless::start(config).expect("headless sidebar");
+    app.wait_for("id:sidebar-chrome-footer")
+        .expect("sidebar footer");
+    let warning = format!("id:sidebar-chrome-footer >> role:alert >> text:{ARCHITECTURE_WARNING}");
+    assert_eq!(app.screen().count(&warning), Ok(0));
+    for (key, update_copy) in [
+        (
+            "1",
+            "The next app update will replace it with the native Apple Silicon build.",
+        ),
+        (
+            "2",
+            "Download the available update to switch to the native Apple Silicon build.",
+        ),
+        (
+            "3",
+            "Restart to install the downloaded Apple Silicon build.",
+        ),
+    ] {
+        app.press_key(&format!("ctrl+shift+{key}"))
+            .expect("updater state changed");
+        app.wait_for(&warning)
+            .expect("architecture warning in the footer");
+        let description = format!(
+            "This Mac has Apple Silicon, but T3 Code is still running the Intel build under Rosetta. {update_copy}"
+        );
+        app.wait_for(&format!(
+            "id:sidebar-chrome-footer >> role:alert >> text:{description}"
+        ))
+        .expect("wording follows the updater state");
+    }
+    for key in ["4", "5"] {
+        app.press_key(&format!("ctrl+shift+{key}"))
+            .expect("native app");
+        assert_eq!(app.screen().count(&warning), Ok(0));
+    }
+}
+
 const MANAGED_UPDATE: &str = "server.updateServerWithProgress";
 const LIFECYCLE: &str = "subscribeServerLifecycle";
 const PROVIDER_UPDATE: &str = "server.updateProvider";

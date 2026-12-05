@@ -1428,8 +1428,8 @@ pub fn sidebar() -> impl IntoElement {
         .child(chrome::sidebar_chrome_footer(crate::screens::pull_requests::list::supported(), Route::Home.into(), chrome::ChromeFooterSlots {
             undo_notice,
             provider_update: client.get().map(chrome::sidebar_provider_update),
+            architecture_warning: super::desktop_update::sidebar_architecture_warning(),
             update: crate::screens::update_everything::sidebar_update_pill(),
-            ..Default::default()
         }));
     drops.area(content, nav)
 }

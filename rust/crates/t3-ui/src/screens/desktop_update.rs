@@ -21,6 +21,9 @@ use t3_client::persistence::external_links::is_web_url;
 use t3_client::view_logic::session::timestamps::{
     format_relative_elapsed, relative_time_elapsed_ms,
 };
+use t3_client::view_logic::shell::desktop_update::{
+    arm64_intel_build_warning, shows_arm64_intel_build_warning,
+};
 use t3_client::view_logic::shell::release_notes::{
     NoteText, ReleaseHeading, ReleaseLinkLabel, ReleaseNotesView, release_age_days, release_url,
     strip_decoded,
@@ -31,7 +34,9 @@ use t3_contracts::ipc::{
 
 use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::services::links::{LinkOpener, link_opener_here};
-use crate::theme::tw;
+use crate::screens::settings::shell::region;
+use crate::theme::{Scope, tw};
+use crate::ui::alert;
 use crate::ui::icon::{Icon, icon_with_class};
 use crate::ui::toast::{Action, ToastOptions, Variant, stacked_thread_toast, toast_manager};
 
@@ -62,6 +67,41 @@ pub struct DesktopUpdateHandle {
 /// This window's updater, if the shell provided one.
 pub fn desktop_update_here() -> Option<DesktopUpdateHandle> {
     use_context::<DesktopUpdateHandle>()
+}
+
+/// `SidebarUpdateArchitectureWarning`.
+pub(super) fn sidebar_architecture_warning() -> Option<AnyElement> {
+    let state = desktop_update_here()?.state;
+    Some(region(
+        move || {
+            state.with(|state| {
+                state
+                    .as_ref()
+                    .filter(|state| shows_arm64_intel_build_warning(Some(state)))
+                    .map(arm64_intel_build_warning)
+            })
+        },
+        |description| {
+            description.map(|description| {
+                alert::alert(
+                    alert::Props {
+                        variant: alert::Variant::Warning,
+                        scope: Scope::Sidebar,
+                        ..Default::default()
+                    },
+                    |context| alert::Slots {
+                        icons: vec![alert::alert_icon(context, Icon::TriangleAlert).into_element()],
+                        content: vec![
+                            alert::alert_title(text(t("Intel build on Apple Silicon")))
+                                .into_element(),
+                            alert::alert_description(context, text(t(description))).into_element(),
+                        ],
+                        ..Default::default()
+                    },
+                )
+            })
+        },
+    ))
 }
 
 /// `DesktopUpdateStatusIconState`.
