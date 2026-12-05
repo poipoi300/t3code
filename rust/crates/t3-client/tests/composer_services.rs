@@ -3965,52 +3965,279 @@ fn check_new_thread_stash_session(saved_before_stash: bool) {
     h.settle();
     let drafts = runtime.composer_drafts();
     seed_new_thread_stash_draft(&drafts, id, "Keep the route");
+    drafts
+        .update(|document| {
+            t3_client::thread_views::composer::web_models::set_runtime_mode(
+                document,
+                id,
+                Some(t3_contracts::provider_policy::RuntimeMode::FullAccess),
+            );
+            Ok(())
+        })
+        .unwrap();
     if saved_before_stash {
         flush_window_drafts(&mut h, &drafts);
     }
     let mut route = navigation.watch(Target::Draft(id.into()));
-    let (initial, _route) = h.run(async move { (route.next().await.unwrap(), route) });
+    let (initial, route) = h.run(async move { (route.next().await.unwrap(), route) });
     assert!(matches!(initial.as_ref(), NewThreadView::Draft(_)));
+
+    let other = stash_runtime(&h);
+    let other_navigation = other.new_threads();
+    let other_stash = other_navigation.prompt_stash(id);
+    let mut stash_changes = other_stash.changes();
+    h.spawn(async move { while stash_changes.next().await.is_some() {} });
+    let other_drafts = other.composer_drafts();
+    let mut other_route = other_navigation.watch(Target::Draft(id.into()));
+    let (initial, other_route) =
+        h.run(async move { (other_route.next().await.unwrap(), other_route) });
+    assert_eq!(
+        matches!(initial.as_ref(), NewThreadView::Draft(_)),
+        saved_before_stash
+    );
 
     h.run(stash.stash_current()).unwrap();
     assert!(drafts.view_key(id).prompt.is_empty());
     assert_eq!(navigation.draft_key(id).unwrap().thread.0, "reserved");
+    assert!(saved_window_session(&h, id).is_none());
 
-    drafts
-        .set_prompt(&key(), "An unrelated edit".into(), 17)
-        .unwrap();
-    flush_window_drafts(&mut h, &drafts);
-    assert!(
-        navigation.draft_key(id).is_some(),
-        "an ordinary flush keeps the route"
-    );
-
-    let other = stash_runtime(&h);
+    h.platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::StorageChanged(
+            storage_key(DraftFormat::Web),
+        ));
+    h.platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::StorageChanged(
+            t3_client::thread_views::composer::stash_service::storage_key(),
+        ));
     h.settle();
-    assert!(other.new_threads().draft_key(id).is_some());
-    let other_drafts = other.composer_drafts();
+    assert!(navigation.draft_key(id).is_some());
+    if saved_before_stash {
+        assert!(other_navigation.draft_key(id).is_some());
+        assert!(other_drafts.view_key(id).prompt.is_empty());
+    } else {
+        assert!(
+            other_drafts.document().borrow()["draftThreadsByThreadKey"]
+                .get(id)
+                .is_none()
+        );
+    }
+
     other_drafts
         .set_prompt(&key(), "Other window".into(), 12)
         .unwrap();
     flush_window_drafts(&mut h, &other_drafts);
     let reload = drafts.clone();
     h.run(async move { reload.load().await }).unwrap();
-    assert!(
-        navigation.draft_key(id).is_some(),
-        "another window keeps the route"
-    );
+    assert!(navigation.draft_key(id).is_some());
     assert_eq!(drafts.view(&key()).prompt.as_ref(), "Other window");
+    assert_eq!(
+        drafts.document().borrow()["draftsByThreadKey"][id]["runtimeMode"],
+        "full-access"
+    );
+    assert!(saved_window_session(&h, id).is_none());
 
     let entry = stash.snapshot().entries[0].clone();
-    h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    if saved_before_stash {
+        h.run(other_stash.restore(entry.id.clone()).unwrap())
+            .unwrap();
+        let reload = drafts.clone();
+        h.run(async move { reload.load().await }).unwrap();
+    } else {
+        h.run(stash.restore(entry.id.clone()).unwrap()).unwrap();
+    }
     assert_eq!(drafts.view_key(id).prompt.as_ref(), "Keep the route");
+    assert_eq!(
+        saved_window_draft(&h, id).unwrap()["prompt"],
+        "Keep the route"
+    );
+    assert!(saved_window_session(&h, id).is_some());
 
+    drop(route);
+    drop(other_route);
     drafts.set_prompt_key(id, String::new(), 0).unwrap();
     flush_window_drafts(&mut h, &drafts);
     assert!(
         navigation.draft_key(id).is_none(),
-        "ordinary clearing can prune the route"
+        "ordinary clearing can prune the closed route"
     );
+}
+
+fn saved_window_session(h: &Harness, id: &str) -> Option<serde_json::Value> {
+    let bytes = futures::executor::block_on(
+        h.platform
+            .get(StorageArea::Ordinary, storage_key(DraftFormat::Web)),
+    )
+    .unwrap()?;
+    SavedDraftDocument::decode_web(&bytes).unwrap().state()["draftThreadsByThreadKey"]
+        .get(id)
+        .cloned()
+}
+
+#[test]
+fn a_mounted_draft_uses_remote_session_changes_and_promotion() {
+    use t3_client::navigation::new_thread::Target;
+    use t3_client::thread_views::composer::web_drafts;
+
+    let mut h = Harness::new("env");
+    let remote = stash_runtime(&h);
+    h.settle();
+    let remote_drafts = remote.composer_drafts();
+    let id = "unmapped-draft";
+    seed_new_thread_stash_draft(&remote_drafts, id, "Promote this");
+    flush_window_drafts(&mut h, &remote_drafts);
+
+    let window = stash_runtime(&h);
+    let navigation = window.new_threads();
+    let mut route = navigation.watch(Target::Draft(id.into()));
+    let (_, _route) = h.run(async move { (route.next().await.unwrap(), route) });
+    let drafts = window.composer_drafts();
+
+    remote_drafts
+        .update(|document| {
+            document["draftThreadsByThreadKey"][id]["threadId"] = json!("remote");
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &remote_drafts);
+    let reload = drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert_eq!(navigation.draft_key(id).unwrap().thread.0, "remote");
+
+    remote_drafts
+        .update(|document| {
+            assert!(web_drafts::mark_promoting(document, id, None));
+            assert!(web_drafts::finalize_promotion(document, id));
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &remote_drafts);
+    h.run(async move { drafts.load().await }).unwrap();
+    assert!(navigation.draft_key(id).is_none());
+    assert_eq!(
+        saved_window_draft(&h, "env:remote").unwrap()["prompt"],
+        "Promote this"
+    );
+}
+
+#[test]
+fn empty_new_thread_sessions_from_stash_are_pruned_after_restart() {
+    use t3_client::navigation::new_thread::Target;
+
+    let mut h = Harness::new("env");
+    let ids = ["first-draft", "second-draft", "third-draft"];
+    for id in ids {
+        let runtime = stash_runtime(&h);
+        let navigation = runtime.new_threads();
+        let stash = navigation.prompt_stash(id);
+        h.settle();
+        let drafts = runtime.composer_drafts();
+        seed_new_thread_stash_draft(&drafts, id, "Stash this prompt");
+        let mut route = navigation.watch(Target::Draft(id.into()));
+        let (_, route) = h.run(async move { (route.next().await.unwrap(), route) });
+        h.run(stash.stash_current()).unwrap();
+        let entry = stash.snapshot().entries[0].id.clone();
+        h.run(stash.delete(entry)).unwrap();
+        drop(route);
+    }
+
+    for round in 0..3 {
+        let runtime = stash_runtime(&h);
+        h.settle();
+        let drafts = runtime.composer_drafts();
+        drafts
+            .set_prompt(&key(), format!("Unrelated {round}"), 0)
+            .unwrap();
+        flush_window_drafts(&mut h, &drafts);
+    }
+    let reopened = stash_runtime(&h);
+    h.settle();
+    for id in ids {
+        assert!(
+            saved_window_session(&h, id).is_none(),
+            "{id} is still on disk"
+        );
+        assert!(reopened.new_threads().draft_key(id).is_none());
+    }
+}
+
+#[test]
+fn a_fresh_draft_store_cleans_up_legacy_empty_sessions_without_overwriting_remote_edits() {
+    let mut h = Harness::new("env");
+    let platform = h.platform.clone();
+    let key = storage_key(DraftFormat::Web);
+    let session = json!({
+        "threadId": "reserved", "environmentId": "env", "projectId": "project",
+        "createdAt": "2025-01-01T00:00:00.000Z"
+    });
+    let mut legacy = json!({"version": 9, "state": {
+        "draftsByThreadKey": {},
+        "draftThreadsByThreadKey": {"closed": session, "edited": session},
+        "logicalProjectDraftThreadKeyByLogicalProjectKey": {},
+    }});
+    let write = |record: &serde_json::Value| {
+        let bytes = serde_json::to_vec(record).unwrap();
+        let platform = platform.clone();
+        let key = key.clone();
+        async move {
+            platform
+                .write(
+                    StorageArea::Ordinary,
+                    vec![StorageWrite {
+                        key,
+                        value: Some(bytes),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+    };
+    h.run(write(&legacy));
+
+    let reopened = stash_runtime(&h);
+    h.settle();
+    assert!(reopened.new_threads().draft_key("closed").is_none());
+    assert!(reopened.new_threads().draft_key("edited").is_none());
+
+    legacy["state"]["draftsByThreadKey"]["edited"] = json!({"prompt": "Saved elsewhere"});
+    h.run(write(&legacy));
+    h.advance(500);
+    assert!(saved_window_session(&h, "closed").is_none());
+    assert!(saved_window_session(&h, "edited").is_some());
+    assert_eq!(
+        saved_window_draft(&h, "edited").unwrap()["prompt"],
+        "Saved elsewhere"
+    );
+}
+
+#[test]
+fn empty_new_thread_sessions_are_pruned_when_unlinked() {
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    let id = "mapped-draft";
+    seed_new_thread_stash_draft(&drafts, id, "");
+    drafts
+        .update(|document| {
+            document["logicalProjectDraftThreadKeyByLogicalProjectKey"] =
+                json!({"env:project": id});
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    assert!(saved_window_session(&h, id).is_some());
+
+    drafts
+        .update(|document| {
+            document["logicalProjectDraftThreadKeyByLogicalProjectKey"] = json!({});
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    assert!(saved_window_session(&h, id).is_none());
+    assert!(runtime.new_threads().draft_key(id).is_none());
 }
 
 #[test]
@@ -4155,6 +4382,12 @@ fn a_failed_stash_flush_keeps_a_remote_edit_to_an_unmapped_new_thread_draft() {
         .unwrap();
     flush_window_drafts(&mut h, &drafts);
 
+    use t3_client::navigation::new_thread::Target;
+    let other = stash_runtime(&h);
+    let mut route = other.new_threads().watch(Target::Draft(id.into()));
+    let (_, _route) = h.run(async move { (route.next().await.unwrap(), route) });
+    let other_drafts = other.composer_drafts();
+
     let release = h.platform.fake.defer_transaction();
     let operation = stash.stash_current();
     let (finish, mut result) = futures::channel::oneshot::channel();
@@ -4178,9 +4411,12 @@ fn a_failed_stash_flush_keeps_a_remote_edit_to_an_unmapped_new_thread_draft() {
     assert_eq!(committed["runtimeMode"], "full-access");
     assert_eq!(&*drafts.view_key(id).prompt, "");
 
-    let other = stash_runtime(&h);
+    h.platform
+        .fake
+        .emit(t3_client::platform::PlatformEvent::StorageChanged(
+            storage_key(DraftFormat::Web),
+        ));
     h.settle();
-    let other_drafts = other.composer_drafts();
     other_drafts
         .update(|document| {
             web_models::set_prompt(document, id, "New remote draft");

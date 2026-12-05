@@ -182,10 +182,14 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
     }
     pub fn watch(&self, target: Target) -> LocalBoxStream<'static, Rc<NewThreadView>> {
         let changes = self.changes();
+        let route = match &target {
+            Target::Draft(id) => Some(self.runtime.composer_drafts().hold_draft_route(id)),
+            _ => None,
+        };
         let this = self.clone();
         futures::stream::unfold(
-            (this, target, changes),
-            |(this, target, mut changes)| async move {
+            (this, target, changes, route),
+            |(this, target, mut changes, route)| async move {
                 changes.next().await?;
                 let view = match this.resolve(&target).await {
                     Ok(view) => view,
@@ -197,7 +201,7 @@ impl<P: Platform + Clone + 'static> NewThreadRuntime<P> {
                         NewThreadView::StartFailed
                     }
                 };
-                Some((Rc::new(view), (this, target, changes)))
+                Some((Rc::new(view), (this, target, changes, route)))
             },
         )
         .boxed_local()

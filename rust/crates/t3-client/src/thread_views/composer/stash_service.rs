@@ -513,10 +513,8 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     })
                 });
             drop(draft_writer);
-            // A new draft may not have saved its session before the stash transaction.
-            let keep_draft = matches!(target, ComposerTarget::Draft { .. }).then_some(key.as_str());
             let saved = match cleared {
-                Ok(_) => drafts.flush_retaining_draft(keep_draft).await.map(|_| ()),
+                Ok(_) => drafts.flush().await.map(|_| ()),
                 Err(error) => Err(error),
             };
             let mut notices: Vec<_> = outcome

@@ -289,6 +289,20 @@ pub fn merge_web_states(
             merge_map(stored.get(key), local.get(key), baseline.get(key)),
         );
     }
+    let redirects = "promotedDraftRedirects";
+    if [stored, local, baseline]
+        .iter()
+        .any(|state| state.get(redirects).is_some())
+    {
+        merged.insert(
+            redirects.into(),
+            merge_map(
+                stored.get(redirects),
+                local.get(redirects),
+                baseline.get(redirects),
+            ),
+        );
+    }
     for key in [
         "stickyModelSelectionByProvider",
         "stickyOptionsByModelByProvider",
@@ -348,12 +362,14 @@ impl WebDraftPersistence {
             .as_deref()
             .map(SavedDraftDocument::decode_web)
             .transpose()?;
-        let state = if let Some(stored) = decoded {
+        let mut state = if let Some(stored) = decoded {
             let stored = stored.migrate_web("1970-01-01T00:00:00.000Z")?;
             merge_web_states(stored.state(), local.state(), self.baseline.state())?
         } else {
             local.state().clone()
         };
+        // The latest stored row may have gained content or a project link.
+        super::composer::web_drafts::discard_empty_sessions(&mut state, &BTreeSet::new());
         let merged = local.replace_current_web_state(state)?;
         let committed = storage
             .transaction(StorageTransaction {

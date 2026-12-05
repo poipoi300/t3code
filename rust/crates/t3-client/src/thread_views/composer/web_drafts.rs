@@ -926,17 +926,16 @@ fn drop_records_without_chips(state: &Value, drafts: &mut Map<String, Value>) {
         }
     }
 }
-pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Value {
-    let mut result = record(state);
-    let mut sessions = record(&state["draftThreadsByThreadKey"]);
-    let mut drafts = record(&state["draftsByThreadKey"]);
+fn empty_unmapped_sessions(state: &Value, open_previews: &BTreeSet<String>) -> Vec<String> {
     let mapped: BTreeSet<_> = record(&state["logicalProjectDraftThreadKeyByLogicalProjectKey"])
         .values()
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
-    let discard: Vec<_> = sessions
-        .iter()
+    state["draftThreadsByThreadKey"]
+        .as_object()
+        .into_iter()
+        .flatten()
         .filter(|(key, session)| {
             !mapped.contains(*key)
                 && session["promotedTo"].is_null()
@@ -944,11 +943,30 @@ pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Valu
                 && !open_previews.contains(*key)
         })
         .map(|(key, _)| key.clone())
-        .collect();
-    for key in discard {
-        sessions.remove(&key);
-        drafts.remove(&key);
+        .collect()
+}
+
+pub(in crate::thread_views) fn discard_empty_sessions(
+    state: &mut Value,
+    open_previews: &BTreeSet<String>,
+) -> bool {
+    let discard = empty_unmapped_sessions(state, open_previews);
+    for key in &discard {
+        if let Some(sessions) = state["draftThreadsByThreadKey"].as_object_mut() {
+            sessions.remove(key);
+        }
+        if let Some(drafts) = state["draftsByThreadKey"].as_object_mut() {
+            drafts.remove(key);
+        }
     }
+    !discard.is_empty()
+}
+
+pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Value {
+    let mut result = Value::Object(record(state));
+    result["draftThreadsByThreadKey"] = record(&state["draftThreadsByThreadKey"]).into();
+    discard_empty_sessions(&mut result, open_previews);
+    let mut drafts = record(&result["draftsByThreadKey"]);
     drop_records_without_chips(state, &mut drafts);
     for value in drafts.values_mut() {
         if !value.is_object() {
@@ -1003,9 +1021,8 @@ pub fn partialize_state(state: &Value, open_previews: &BTreeSet<String>) -> Valu
             }
         }
     }
-    result.insert("draftsByThreadKey".into(), drafts.into());
-    result.insert("draftThreadsByThreadKey".into(), sessions.into());
-    result.into()
+    result["draftsByThreadKey"] = drafts.into();
+    result
 }
 pub fn mark_promoting(state: &mut Value, draft_key: &str, destination: Option<&Value>) -> bool {
     let Some(session) = state
