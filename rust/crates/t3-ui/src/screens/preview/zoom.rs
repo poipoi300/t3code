@@ -90,6 +90,10 @@ pub(crate) struct ZoomHandle(Rc<RefCell<Option<PanKey>>>);
 type PanKey = Rc<dyn Fn(&str) -> bool>;
 
 impl ZoomHandle {
+    pub(crate) fn clear(&self) {
+        *self.0.borrow_mut() = None;
+    }
+
     /// TS `pan`: whether the zoomed image took `key` (an arrow it can pan along).
     pub(crate) fn pan(&self, key: &str) -> bool {
         let pan = self.0.borrow().clone();

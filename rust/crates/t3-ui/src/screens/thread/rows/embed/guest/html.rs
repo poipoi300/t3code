@@ -962,6 +962,10 @@ mod tests {
                                     src: PNG.into(),
                                     name: "Small".into(),
                                 },
+                                t3_client::thread_views::html_render_controls::HtmlRenderImage {
+                                    src: WEB_IMAGE.into(),
+                                    name: "Unavailable".into(),
+                                },
                             ],
                             index: 0,
                         }))
@@ -999,7 +1003,7 @@ mod tests {
         .expect("probe starts");
         app.wait_for("Open gallery").expect("the page");
         app.press("role:button[Open gallery]").expect("open");
-        app.wait_for("Wide (1/2)").expect("the wide image");
+        app.wait_for("Wide (1/3)").expect("the wide image");
         app.wait_for("id:zoomable-image").expect("drawn");
         let fitted = bounds_of(&app, "zoomable-image").size.width.0;
         assert!(fitted < 1280.0, "fitted to the window: {fitted}");
@@ -1024,7 +1028,7 @@ mod tests {
             })
         })
         .expect("panned");
-        assert!(app.screen().shows("Wide (1/2)"), "the gallery stayed");
+        assert!(app.screen().shows("Wide (1/3)"), "the gallery stayed");
         // `0` fits again; then the arrows step the gallery.
         app.press_key("0").expect("fit");
         app.wait_until("fitted", std::time::Duration::from_secs(5), |screen| {
@@ -1035,7 +1039,31 @@ mod tests {
         })
         .expect("fit");
         app.press_key("right").expect("step");
-        app.wait_for("Small (2/2)").expect("next image");
+        app.wait_for("Small (2/3)").expect("next image");
+
+        app.press("role:button[Previous media]")
+            .expect("back to wide");
+        app.wait_for("Wide (1/3)").expect("wide again");
+        app.press("id:zoomable-viewport").expect("zoom again");
+        app.wait_until(
+            "zoomed again",
+            std::time::Duration::from_secs(5),
+            |screen| {
+                screen.layout_nodes().iter().any(|node| {
+                    node.test_id.as_deref() == Some("zoomable-image")
+                        && (node.bounds.size.width.0 - fitted * 2.0).abs() < 2.0
+                })
+            },
+        )
+        .expect("200% before leaving");
+        app.press_key("shift+tab").expect("focus Previous media");
+        app.press_key("enter").expect("wrap to unavailable");
+        app.wait_for("Unavailable (3/3)").expect("last slide");
+        app.wait_for("text:/Image unavailable/").expect("fallback");
+        app.press_key("right")
+            .expect("step from the unavailable slide");
+        app.wait_for("Wide (1/3)")
+            .expect("the former image's pan handler must not consume ArrowRight");
     }
 
     #[component]

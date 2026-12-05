@@ -148,6 +148,7 @@ fn gallery(
                 .child(navigation(Icon::ChevronLeft, "Previous media", -1))
                 .child(dynamic(move || {
                     let image = shown[position.get()].clone();
+                    zoom.clear();
                     let zoom = zoom.clone();
                     Some(untracked(|| picture(&image.src, &image.name, zoom)))
                 }))
