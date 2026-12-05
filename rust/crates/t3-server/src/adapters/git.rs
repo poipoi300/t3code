@@ -895,7 +895,7 @@ pub enum SavedRepository {
     NotRecorded,
     /// Recorded when the folder was not a repository: one created there since is not trusted.
     NotRepository,
-    Repository(t3_git::RepositoryBinding),
+    Repository(Box<t3_git::RepositoryBinding>),
 }
 
 #[cfg(feature = "local-services")]
@@ -904,7 +904,7 @@ impl SavedRepository {
         match self {
             Self::NotRecorded => Ok(git),
             Self::NotRepository => git.with_no_repository_binding().await,
-            Self::Repository(binding) => git.with_repository_binding(binding).await,
+            Self::Repository(binding) => git.with_repository_binding(*binding).await,
         }
     }
 }
@@ -942,7 +942,7 @@ impl SavedRepositoryBindings for crate::adapters::orchestration::OrchestrationAd
                 {
                     None => SavedRepository::NotRecorded,
                     Some(None) => SavedRepository::NotRepository,
-                    Some(Some(binding)) => SavedRepository::Repository(binding),
+                    Some(Some(binding)) => SavedRepository::Repository(Box::new(binding)),
                 },
             )
         })
@@ -1225,7 +1225,7 @@ pub mod vcs {
             let expected = match &saved {
                 SavedRepository::NotRecorded => None,
                 SavedRepository::NotRepository => Some(None),
-                SavedRepository::Repository(binding) => Some(Some(binding)),
+                SavedRepository::Repository(binding) => Some(Some(binding.as_ref())),
             };
             Ok(workflow.git().recorded_repository() == expected)
         }
@@ -1526,7 +1526,9 @@ pub mod vcs {
             });
             let _ = workflows
                 .bindings
-                .set(Arc::new(Fixed(SavedRepository::Repository(saved))));
+                .set(Arc::new(Fixed(SavedRepository::Repository(Box::new(
+                    saved,
+                )))));
             let broadcaster =
                 status_broadcaster(root, workflows, Arc::new(t3_git::DisabledVcsPolling));
 
