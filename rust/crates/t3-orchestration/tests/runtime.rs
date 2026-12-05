@@ -1331,7 +1331,10 @@ async fn a_launched_worktree_is_bound_before_its_first_turn() -> Result<()> {
         std::fs::read(&store_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|saved| saved["bindings"].get(&key).is_some())
+            // A spelling through a link (a symlinked temp folder) is saved as an alias.
+            .is_some_and(|saved| {
+                saved["bindings"].get(&key).is_some() || saved["aliases"].get(&key).is_some()
+            })
     };
     let wrapped = std::sync::Mutex::new(None::<Arc<Probe>>);
     let root = workspace.path.clone();

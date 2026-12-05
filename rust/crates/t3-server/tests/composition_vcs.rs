@@ -964,13 +964,23 @@ async fn status_reads_refuse_a_folder_whose_saved_repository_changed() {
     s.runtime.take().unwrap().shutdown().await.unwrap();
 }
 
-/// The saved record for `folder` in the server's bindings file.
-fn saved_record(home: &Path, folder: &Path) -> Value {
-    let saved: Value = serde_json::from_slice(
-        &std::fs::read(home.join("userdata").join("repository-bindings.json")).unwrap(),
+/// The server's bindings file, through the store the server reads it with.
+fn bindings_store(
+    home: &Path,
+) -> t3_orchestration::runtime::repository_bindings::FileRepositoryBindings {
+    t3_orchestration::runtime::repository_bindings::FileRepositoryBindings::new(
+        home.join("userdata").join("repository-bindings.json"),
     )
-    .unwrap();
-    saved["bindings"][folder.to_string_lossy().as_ref()].clone()
+}
+
+/// The saved record the server finds for `folder`, under the spelling given.
+async fn saved_record(home: &Path, folder: &Path) -> Value {
+    use t3_orchestration::api::RepositoryBindingStore;
+    bindings_store(home)
+        .get(folder)
+        .await
+        .unwrap()
+        .unwrap_or_default()
 }
 
 /// Re-review 4, explicit trust: the git panel's Initialize creates the repository at the user's
@@ -996,8 +1006,82 @@ async fn initialising_through_the_server_trusts_the_new_repository() {
     ok(s.call("vcs.init", json!({"cwd": key})).await);
     let refreshed = ok(s.call("vcs.refreshStatus", json!({"cwd": key})).await);
     assert_eq!(refreshed["isRepo"], true, "{refreshed}");
-    let record = saved_record(s.home(), &folder);
+    let record = saved_record(s.home(), &folder).await;
     assert_eq!(record["repository"]["version"], 3, "{record}");
+    s.socket.close(None).await.unwrap();
+    s.runtime.take().unwrap().shutdown().await.unwrap();
+}
+
+/// Lane 46: a folder the server first saw empty through a link (a symlinked home or temp
+/// folder, or a project opened through a link) and then initialised under its real path is
+/// served under both spellings. The link's earlier record used to hide the new one, and reads
+/// through the link were refused as a repository created after the folder was first seen.
+/// A link retargeted to another trusted repository afterwards is still refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_saved_through_a_link_follows_a_repository_created_under_its_real_path() {
+    use t3_orchestration::api::RepositoryBindingStore;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_owned();
+    let real = home.join("worktrees").join("real");
+    let folder = real.join("fresh");
+    std::fs::create_dir_all(&folder).unwrap();
+    let link = home.join("worktrees").join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let via_link = link.join("fresh");
+    // What a server saves when it first sees the empty folder through the link.
+    bindings_store(&home)
+        .put(&via_link, json!({"repository": null}))
+        .await
+        .unwrap();
+    let other = home.join("worktrees").join("other");
+    std::fs::create_dir_all(other.join("fresh")).unwrap();
+
+    let mut s = Server::start_in(temp).await;
+    let real_key = canonical(&folder).to_string_lossy().into_owned();
+    let link_key = via_link.to_string_lossy().into_owned();
+    ok(s.call("vcs.init", json!({"cwd": real_key})).await);
+    for key in [&link_key, &real_key] {
+        let refreshed = ok(s.call("vcs.refreshStatus", json!({"cwd": key})).await);
+        assert_eq!(refreshed["isRepo"], true, "{key}: {refreshed}");
+    }
+    assert_eq!(
+        saved_record(s.home(), &via_link).await,
+        saved_record(s.home(), Path::new(&real_key)).await
+    );
+
+    // Retargeted, the link still names the first folder's repository and is refused.
+    let other_key = canonical(&other.join("fresh"))
+        .to_string_lossy()
+        .into_owned();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    repository_changed(s.call("vcs.refreshStatus", json!({"cwd": link_key})).await);
+    // Initialised through another link: its real path finds the same record.
+    let other_link = home.join("worktrees").join("other-link");
+    std::os::unix::fs::symlink(&other, &other_link).unwrap();
+    let other_via_link = other_link.join("fresh").to_string_lossy().into_owned();
+    ok(s.call("vcs.init", json!({"cwd": other_via_link})).await);
+    let refreshed = ok(s.call("vcs.refreshStatus", json!({"cwd": other_key})).await);
+    assert_eq!(refreshed["isRepo"], true, "{refreshed}");
+    assert_eq!(
+        saved_record(s.home(), Path::new(&other_key)).await["repository"]["version"],
+        3
+    );
+    // Its new target is now a trusted repository, and the retargeted link is still refused.
+    repository_changed(s.call("vcs.refreshStatus", json!({"cwd": link_key})).await);
+    repository_changed(s.call("vcs.refreshBranch", json!({"cwd": link_key})).await);
+    // Pointed back, it is served again.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let refreshed = ok(s.call("vcs.refreshStatus", json!({"cwd": link_key})).await);
+    assert_eq!(refreshed["isRepo"], true, "{refreshed}");
+    // A repository replaced at the real path is refused under both spellings.
+    std::fs::remove_dir_all(folder.join(".git")).unwrap();
+    repository(&folder);
+    for key in [&link_key, &real_key] {
+        repository_changed(s.call("vcs.refreshStatus", json!({"cwd": key})).await);
+    }
     s.socket.close(None).await.unwrap();
     s.runtime.take().unwrap().shutdown().await.unwrap();
 }
@@ -1017,7 +1101,7 @@ async fn a_worktree_created_through_the_server_is_recorded_as_trusted() {
         )
         .await);
     let worktree = PathBuf::from(created["worktree"]["path"].as_str().unwrap());
-    let record = saved_record(s.home(), &worktree);
+    let record = saved_record(s.home(), &worktree).await;
     assert_eq!(record["repository"]["version"], 3, "{record}");
     let refreshed = ok(s
         .call(

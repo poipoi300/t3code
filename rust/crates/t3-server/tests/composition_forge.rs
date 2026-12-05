@@ -182,23 +182,34 @@ fn fake_glab(bin: &Path, published: &Path) {
     }
 }
 
-fn record_empty_checkout(base: &Path, destination: &Path) {
-    std::fs::create_dir_all(destination).unwrap();
-    let path = base.join("userdata/repository-bindings.json");
-    let mut records: Value = std::fs::read(&path).map_or_else(
-        |_| json!({"version": 1, "bindings": {}}),
-        |bytes| serde_json::from_slice(&bytes).unwrap(),
-    );
-    records["bindings"][destination.to_string_lossy().as_ref()] = json!({"repository":null});
-    std::fs::write(path, serde_json::to_vec(&records).unwrap()).unwrap();
+/// The server's bindings file, through the store the server reads and writes it with.
+fn bindings_store(
+    base: &Path,
+) -> t3_orchestration::runtime::repository_bindings::FileRepositoryBindings {
+    t3_orchestration::runtime::repository_bindings::FileRepositoryBindings::new(
+        base.join("userdata/repository-bindings.json"),
+    )
 }
 
-fn assert_trusted_clone(base: &Path, destination: &Path) {
-    let records: Value = serde_json::from_slice(
-        &std::fs::read(base.join("userdata/repository-bindings.json")).unwrap(),
-    )
-    .unwrap();
-    let binding = &records["bindings"][destination.to_string_lossy().as_ref()]["repository"];
+/// Saves `destination` as a server does when it first sees the folder empty.
+async fn record_empty_checkout(base: &Path, destination: &Path) {
+    use t3_orchestration::api::RepositoryBindingStore;
+    std::fs::create_dir_all(destination).unwrap();
+    bindings_store(base)
+        .put(destination, json!({"repository": null}))
+        .await
+        .unwrap();
+}
+
+/// The clone's binding, as the server finds it under the spelling the client gave.
+async fn assert_trusted_clone(base: &Path, destination: &Path) {
+    use t3_orchestration::api::RepositoryBindingStore;
+    let record = bindings_store(base)
+        .get(destination)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    let binding = &record["repository"];
     assert_eq!(binding["version"], 3, "{binding}");
     assert_eq!(
         Path::new(binding["git_dir"].as_str().unwrap()),
@@ -666,7 +677,7 @@ async fn repositories_discovery_and_pull_requests_go_through_the_one_forge_regis
     let remote = s.home().join("remote.git");
     bare(&remote, Some(&seed));
     let destination = s.home().join("code").join("web");
-    record_empty_checkout(&s.base(), &destination);
+    record_empty_checkout(&s.base(), &destination).await;
     let cloned = ok(s
         .call(
             "sourceControl.cloneRepository",
@@ -678,7 +689,23 @@ async fn repositories_discovery_and_pull_requests_go_through_the_one_forge_regis
         "hello\n"
     );
     assert!(cloned["cwd"].as_str().unwrap().ends_with("web"));
-    assert_trusted_clone(&s.base(), &destination);
+    assert_trusted_clone(&s.base(), &destination).await;
+    // Lane 46: a destination first seen through a link. The clone records the real path, and
+    // the link finds that record rather than its own earlier one.
+    #[cfg(unix)]
+    {
+        let link = s.home().join("code-link");
+        std::os::unix::fs::symlink(s.home().join("code"), &link).unwrap();
+        let through = link.join("linked");
+        record_empty_checkout(&s.base(), &through).await;
+        ok(s.call(
+            "sourceControl.cloneRepository",
+            json!({"remoteUrl": remote.to_string_lossy(), "destinationPath": through.to_string_lossy()}),
+        )
+        .await);
+        assert_trusted_clone(&s.base(), &through).await;
+        assert_trusted_clone(&s.base(), &s.home().join("code").join("linked")).await;
+    }
     // A second clone into the same, now non-empty, folder fails with the service's reason.
     let occupied = failure(
         s.call(
@@ -1418,7 +1445,7 @@ async fn project_clones_stream_start_retry_and_end_with_the_socket() {
     let remote = s.home().join("remote.git");
     bare(&remote, Some(&seed));
     let destination = s.home().join("clones").join("web");
-    record_empty_checkout(&s.base(), &destination);
+    record_empty_checkout(&s.base(), &destination).await;
     let start = |id: &str, remote: &Path, destination: &Path| {
         json!({
             "projectId": id, "title": "Web", "createdAt": "2026-11-14T00:00:00.000Z",
@@ -1439,7 +1466,7 @@ async fn project_clones_stream_start_retry_and_end_with_the_socket() {
         "hello\n"
     );
     assert!(s.project_root("clone-1").unwrap().ends_with("web"));
-    assert_trusted_clone(&s.base(), &destination);
+    assert_trusted_clone(&s.base(), &destination).await;
     // A finished clone has nothing to cancel or retry.
     assert_eq!(
         ok(
@@ -1509,7 +1536,7 @@ async fn project_clones_stream_start_retry_and_end_with_the_socket() {
         std::fs::read_to_string(finalizing.join("local-note")).unwrap(),
         "keep this file"
     );
-    assert_trusted_clone(&s.base(), &finalizing);
+    assert_trusted_clone(&s.base(), &finalizing).await;
 
     // A failed clone only owns its private staging checkout. A replacement that appears
     // in the published location before retry belongs to the user.
