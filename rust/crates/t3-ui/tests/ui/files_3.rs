@@ -990,7 +990,7 @@ fn a_database_of_nested_views_previews_at_once() {
 }
 
 /// FilePreviewPanel wraps a workspace image in MediaActions: its paths copy, relative to the
-/// workspace; saving and copying the image are shown but cannot be chosen yet.
+/// workspace, and Save image reads the file's asset (`prv_media` covers the save itself).
 #[test]
 fn a_workspace_image_has_the_media_menu() {
     // A context menu opens with a mouse: a desktop, not the default phone idiom.
@@ -1010,11 +1010,8 @@ fn a_workspace_image_has_the_media_menu() {
     assert_eq!(app.screen().clipboard(), Some("photo.png"));
     app.right_click(r"label:/^\/repo\/photo\.png$/")
         .expect("reopen the media menu");
-    let save = app.press("role:menuitem[Save image]");
-    assert!(
-        save.as_ref().is_err_and(|error| error.contains("disabled")),
-        "{save:?}"
-    );
+    app.press("role:menuitem[Save image]")
+        .expect("the file viewer's image can be saved");
 }
 
 /// `count` lines of 64 bytes: `line 0000042 xxxx…\n`.
