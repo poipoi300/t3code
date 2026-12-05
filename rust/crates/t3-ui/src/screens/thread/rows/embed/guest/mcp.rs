@@ -988,7 +988,7 @@ mod tests {
                 ButtonVariant::Ghost,
                 ButtonSize::Xs,
                 || false,
-                move || action(),
+                action,
             )
         };
         view()

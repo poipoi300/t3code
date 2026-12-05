@@ -249,13 +249,14 @@ async fn save_media(source: &MediaSource) -> Result<bool, String> {
     use crate::runtime::save::SaveOutcome;
     let bytes = read_media(source, MAX_SAVED_MEDIA_BYTES).await?;
     let suggested = t3_client::mcp_apps::downloads::safe_file_name(&media_file_name(source));
-    match crate::runtime::save::save_bytes(
-        suggested,
-        bytes,
-        t3_client::mcp_apps::downloads::write_new_file,
-    )
-    .await
-    {
+    #[cfg(not(target_arch = "wasm32"))]
+    let write = t3_client::mcp_apps::downloads::write_new_file;
+    // The web has no file system: `save_bytes` refuses before anything would be written.
+    #[cfg(target_arch = "wasm32")]
+    let write = |_: &std::path::Path, _: &[u8]| -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    };
+    match crate::runtime::save::save_bytes(suggested, bytes, write).await {
         SaveOutcome::Saved => Ok(true),
         SaveOutcome::Declined => Ok(false),
         SaveOutcome::Unasked(error) | SaveOutcome::Failed(error) => Err(error),
@@ -274,7 +275,7 @@ async fn copy_image(source: &MediaSource) -> Result<(), String> {
         .map_err(|_| crate::screens::panel::file_formats::COPY_UNDECODABLE)?;
     #[cfg(target_arch = "wasm32")]
     let png = convert();
-    let png = png.map_err(|message| t(message))?;
+    let png = png.map_err(t)?;
     set_clipboard_image(
         t3_client::workspace::project_files::assets::preview_data_url("image/png", &png),
     );

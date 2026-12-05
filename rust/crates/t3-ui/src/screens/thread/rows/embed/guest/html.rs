@@ -1046,7 +1046,7 @@ mod tests {
         let control = |label: &'static str, action: Box<dyn Fn()>| {
             nsh_base::button()
                 .accessibility_label(Some(SharedString::from(label)))
-                .on_press(move || action())
+                .on_press(action)
                 .child(text(label))
         };
         view()

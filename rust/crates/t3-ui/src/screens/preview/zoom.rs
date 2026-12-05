@@ -84,7 +84,10 @@ pub(crate) fn wheel_zoom(zoom: f32, delta_y: f32) -> f32 {
 /// TS `ZoomableImageHandle`: lets the dialog around the image ask it to pan with an arrow key
 /// before the key steps through a gallery.
 #[derive(Clone, Default)]
-pub(crate) struct ZoomHandle(Rc<RefCell<Option<Rc<dyn Fn(&str) -> bool>>>>);
+pub(crate) struct ZoomHandle(Rc<RefCell<Option<PanKey>>>);
+
+/// Pans the zoomed image along an arrow key, saying whether it took the key.
+type PanKey = Rc<dyn Fn(&str) -> bool>;
 
 impl ZoomHandle {
     /// TS `pan`: whether the zoomed image took `key` (an arrow it can pan along).

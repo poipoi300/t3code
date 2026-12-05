@@ -22,7 +22,9 @@ mod helper_tests;
 #[cfg(test)]
 mod hostile;
 mod image;
-pub(crate) use image::{COPY_UNDECODABLE, bounded_size, clipboard_png, raster_info};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use image::COPY_UNDECODABLE;
+pub(crate) use image::{bounded_size, clipboard_png, raster_info};
 mod isolate;
 mod media;
 mod notebook;

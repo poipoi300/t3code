@@ -756,16 +756,15 @@ fn drawn_page(
         .child(dynamic(move || {
             let data = data.get();
             let label = label.clone();
-            untracked(|| match data {
-                None => None,
-                Some(source) => Some(
+            untracked(|| {
+                data.map(|source| {
                     image(nsh_core::element::ImageSrc::from((*source).clone()))
                         .role(AccessibilityRole::Image)
                         .label(SharedString::from(label))
                         .w(move || px(width() as f32))
                         .h(move || px(height() as f32))
-                        .into_element(),
-                ),
+                        .into_element()
+                })
             })
         }))
 }
