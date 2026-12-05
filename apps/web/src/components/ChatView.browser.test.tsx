@@ -1,6 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { ChatAttachmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -13,6 +13,12 @@ import "~/components/ChatView";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { compressImageForStash } from "~/lib/imageCompression";
+import {
+  PROMPT_STASH_STORAGE_KEY,
+  usePromptStashStore,
+  writePromptStashStorageForTest,
+} from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -39,6 +45,8 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   ]);
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
+
+vi.mock(import("~/lib/imageCompression"), { spy: true });
 
 vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
@@ -358,4 +366,168 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   // The thread keeps its latest structure, and the timeline may remember the one before it.
   const kept = shown.slice(0, -2).flatMap((structure, round) => (structure.deref() ? [round] : []));
   expect(kept).toEqual([]);
+});
+
+function emptyPromptStash(): Disposable {
+  const entries = usePromptStashStore.getState().entries;
+  const saved = localStorage.getItem(PROMPT_STASH_STORAGE_KEY);
+  writePromptStashStorageForTest(JSON.stringify({ version: 2, state: { entries: [] } }));
+  return {
+    [Symbol.dispose]() {
+      if (saved === null) {
+        localStorage.removeItem(PROMPT_STASH_STORAGE_KEY);
+      } else {
+        localStorage.setItem(PROMPT_STASH_STORAGE_KEY, saved);
+      }
+      usePromptStashStore.setState({ entries });
+    },
+  };
+}
+
+it("opens the stash drawer while an image is still being saved", async () => {
+  using _stash = emptyPromptStash();
+  const name = "stash-pending-image";
+  using _environment = installFakeEnvironment([threadWithHistory(name, 1)]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const id = ThreadId.make(name);
+  const ref = scopeThreadRef(ENVIRONMENT_ID, id);
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${id}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${name}.`)).toBeVisible();
+
+  const gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+  const file = new File([Uint8Array.from(atob(gif), (byte) => byte.charCodeAt(0))], "parked.gif", {
+    type: "image/gif",
+  });
+  const previewUrl = URL.createObjectURL(file);
+  using _preview = { [Symbol.dispose]: () => URL.revokeObjectURL(previewUrl) };
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("Parked");
+  useComposerDraftStore.getState().addImages(ref, [
+    {
+      type: "image",
+      id: ChatAttachmentId.make("parked"),
+      name: file.name,
+      mimeType: file.type,
+      sizeBytes: file.size,
+      previewUrl,
+      file,
+    },
+  ]);
+  const pending = Promise.withResolvers<void>();
+  const compressor = vi.mocked(compressImageForStash).mockImplementationOnce(async () => {
+    await pending.promise;
+    return {
+      ok: true,
+      image: {
+        dataUrl: `data:image/gif;base64,${gif}`,
+        mimeType: file.type,
+        sizeBytes: file.size,
+        recompressed: false,
+      },
+    };
+  });
+  using _compression = {
+    [Symbol.dispose]() {
+      pending.resolve();
+      compressor.mockReset();
+    },
+  };
+  await userEvent.keyboard("{ControlOrMeta>}s{/ControlOrMeta}");
+  const badge = page.getByRole("button", { name: "Stashed prompts: 1. Open stash." });
+  await expect.element(badge).toBeEnabled();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Typed meanwhile");
+  expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt).toBe("Typed meanwhile");
+  await badge.click();
+  await expect.element(page.getByText("saving 1 image…", { exact: true })).toBeVisible();
+  expect(usePromptStashStore.getState().entries[0]).toMatchObject({
+    prompt: "Parked",
+    attachments: [],
+  });
+  pending.resolve();
+  await vi.waitFor(() =>
+    expect(usePromptStashStore.getState().entries[0]?.attachments).toHaveLength(1),
+  );
+});
+
+it("reports a refused stash write and leaves the draft intact", async () => {
+  using _stash = emptyPromptStash();
+  const name = "stash-storage-refusal";
+  using _environment = installFakeEnvironment([threadWithHistory(name, 1)]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const id = ThreadId.make(name);
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${id}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${name}.`)).toBeVisible();
+
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("Parked");
+  const original = Storage.prototype.setItem;
+  using _quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key: string,
+    value: string,
+  ) {
+    if (key === PROMPT_STASH_STORAGE_KEY) {
+      throw new DOMException("quota", "QuotaExceededError");
+    }
+    original.call(this, key, value);
+  });
+  await userEvent.keyboard("{ControlOrMeta>}s{/ControlOrMeta}");
+  await expect
+    .element(page.getByText("Could not stash this prompt", { exact: true }))
+    .toBeVisible();
+  await expect
+    .element(
+      page.getByText(
+        "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again.",
+        { exact: true },
+      ),
+    )
+    .toBeVisible();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, id))?.prompt,
+  ).toBe("Parked");
+  expect(usePromptStashStore.getState().entries).toHaveLength(0);
+});
+
+it("quietly ignores restoring a stash entry already taken by another tab", async () => {
+  using _stash = emptyPromptStash();
+  const name = "stash-taken";
+  using _environment = installFakeEnvironment([threadWithHistory(name, 1)]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const id = ThreadId.make(name);
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${id}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${name}.`)).toBeVisible();
+
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("Shared");
+  await userEvent.keyboard("{ControlOrMeta>}s{/ControlOrMeta}");
+  await page.getByRole("button", { name: "Stashed prompts: 1. Open stash." }).click();
+  localStorage.setItem(
+    PROMPT_STASH_STORAGE_KEY,
+    JSON.stringify({ version: 2, state: { entries: [] } }),
+  );
+  await page.getByRole("button", { name: "Restore stashed prompt: Shared" }).click();
+  await expect.element(page.getByRole("button", { name: "Close stash" })).not.toBeInTheDocument();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, id))?.prompt ??
+      "",
+  ).toBe("");
+  expect(document.querySelector("[data-type=error]")).toBeNull();
 });
