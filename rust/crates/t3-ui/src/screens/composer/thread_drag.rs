@@ -757,7 +757,7 @@ mod tests {
                 selection.toggle_thread("7:machinesecond");
             });
             on_key("f7", move |_| cover.set(true));
-            on_key("f11", move |_| sidebar_shown.set(false));
+            on_key("f12", move |_| sidebar_shown.set(false));
             on_key("f8", move |_| {
                 navigator.open(Route::Thread(thread("source")))
             });
@@ -880,6 +880,7 @@ mod tests {
     }
 
     const SOURCE_GRIP: &str = "id:sidebar-drag-grip-7:machinesource";
+    const OVERLAY: &str = "id:sidebar-drop-overlay";
     const GHOST: &str = "id:thread-context-drag-ghost";
     const HIGHLIGHT: &str = "id:thread-context-drop-over";
     const RECORDED: &str = "Child reference in draft";
@@ -893,6 +894,11 @@ mod tests {
         let mut app = Headless::start(EngineConfig {
             ui_sets: crate::registries(),
             viewport: size(px(1080.0), px(height)),
+            environment: nsh_core::platform::Environment {
+                os: nsh_core::platform::Os::Linux,
+                idiom: nsh_core::platform::Idiom::Desktop,
+                ..Default::default()
+            },
             ..EngineConfig::new(Root::new::<MountedThreadComposer>(move || {
                 ComposerFixture {
                     case: DropCase::Local as u16,
@@ -1147,7 +1153,7 @@ mod tests {
     fn an_overlay_refuses_a_sidebar_thread_drop() {
         let mut app = sidebar_composer();
         app.press_key("f7").unwrap();
-        app.wait_for("id:sidebar-drop-overlay").unwrap();
+        app.wait_for(OVERLAY).unwrap();
         hold_sidebar_thread(&mut app, false);
         assert_eq!(app.screen().matches(HIGHLIGHT), Ok(false));
         assert_sidebar_drop_refused(&mut app);
@@ -1167,7 +1173,7 @@ mod tests {
     fn escape_cancels_the_sidebar_drag_while_a_popover_covers_the_composer() {
         let mut app = sidebar_composer();
         app.press_key("f7").unwrap();
-        app.wait_for("id:sidebar-drop-overlay").unwrap();
+        app.wait_for(OVERLAY).unwrap();
         hold_sidebar_thread(&mut app, false);
         app.press_key("escape").unwrap();
         app.wait_for_gone(GHOST, WAIT).unwrap();
@@ -1190,7 +1196,7 @@ mod tests {
         let mut app = sidebar_composer();
         hold_sidebar_thread(&mut app, false);
         app.wait_for(HIGHLIGHT).unwrap();
-        app.press_key("f11").unwrap();
+        app.press_key("f12").unwrap();
         app.wait_for_gone(SOURCE_GRIP, WAIT).unwrap();
         app.wait_for_gone(GHOST, WAIT).unwrap();
         assert_sidebar_drop_refused(&mut app);
@@ -1308,22 +1314,58 @@ mod tests {
     }
 
     #[test]
-    fn escape_cancels_the_drag_before_a_new_overlay_with_editor_focus() {
+    fn escape_cancels_the_drag_and_dismisses_a_new_overlay_with_editor_focus() {
         let mut app = sidebar_composer();
         hold_sidebar_thread(&mut app, false);
         app.press_key("f7").unwrap();
-        app.wait_for("id:sidebar-drop-overlay").unwrap();
+        app.wait_for(OVERLAY).unwrap();
         app.type_text("id:sidebar-drop-overlay-editor", "editing")
             .unwrap();
 
         app.press_key("escape").unwrap();
         app.wait_for_gone(GHOST, WAIT).unwrap();
         app.wait_for_gone(HIGHLIGHT, WAIT).unwrap();
-        assert_eq!(app.screen().matches("id:sidebar-drop-overlay"), Ok(true));
+        assert_eq!(app.screen().matches(OVERLAY), Ok(false));
         assert_sidebar_drop_refused(&mut app);
+    }
+
+    #[test]
+    fn escape_cancels_a_pending_row_press_and_dismisses_the_overlay() {
+        use nsh_core::TouchPhase;
+
+        let mut app = sidebar_composer();
+        app.press_key("f7").unwrap();
+        app.wait_for(OVERLAY).unwrap();
+        let row = RowPointer::child_thread(&app);
+        let destination = center(bounds(&app, "thread-context-drop"));
+        row.send(&app, TouchPhase::Start, center(row.bounds));
+        app.settle();
 
         app.press_key("escape").unwrap();
-        app.wait_for_gone("id:sidebar-drop-overlay", WAIT).unwrap();
+        assert_eq!(app.screen().matches(OVERLAY), Ok(false));
+
+        row.send(&app, TouchPhase::Move, destination);
+        app.settle();
+        assert_eq!(app.screen().matches(GHOST), Ok(false));
+        row.send(&app, TouchPhase::End, destination);
+        app.settle();
+        assert!(!app.screen().shows(RECORDED));
+    }
+
+    #[test]
+    fn losing_window_focus_cancels_the_sidebar_drag() {
+        let mut app = sidebar_composer();
+        hold_sidebar_thread(&mut app, false);
+        app.wait_for(HIGHLIGHT).unwrap();
+        assert!(app.window_state("main").unwrap().unwrap().focused);
+        app.set_environment("blur the main window", |environment| {
+            environment.window_state.as_mut().unwrap().focused = false;
+        })
+        .unwrap();
+
+        assert_eq!(app.screen().matches(GHOST), Ok(false));
+        assert_eq!(app.screen().matches(HIGHLIGHT), Ok(false));
+        assert_sidebar_drop_refused(&mut app);
     }
 
     #[test]
