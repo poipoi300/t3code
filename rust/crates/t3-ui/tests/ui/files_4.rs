@@ -471,6 +471,76 @@ fn a_reopened_pdf_returns_to_the_page_and_zoom_it_was_left_at() {
     assert_eq!(zoom_label(&app), zoom, "the zoom too");
 }
 
+#[component]
+fn ResizedPdfCase() -> impl IntoElement {
+    let shown = signal(true);
+    let page_count = signal(3);
+    let control = |label: &'static str, press: Box<dyn Fn()>| {
+        nsh_base::button()
+            .accessibility_label(Some(label.into()))
+            .on_press(press)
+            .child(text(label))
+    };
+    view()
+        .flex_1()
+        .child(control(
+            "Toggle PDF",
+            Box::new(move || shown.update(|shown| *shown = !*shown)),
+        ))
+        .child(control("Shrink PDF", Box::new(move || page_count.set(1))))
+        .child(control("Grow PDF", Box::new(move || page_count.set(4))))
+        .child(when(shown, move || {
+            isolated(asset_case(
+                "resized.pdf",
+                pdf_with_pages(&vec!["0 0 612 792"; page_count.get()]),
+            ))
+        }))
+}
+
+#[test]
+fn a_reopened_pdf_discards_remembered_page_shapes_when_the_page_count_changes() {
+    let mut app = start_root(DESKTOP, Root::of::<ResizedPdfCase>());
+    app.wait_for("role:image[Page 1]").expect("three-page PDF");
+    app.scroll("id:pdf-pages", px(4000.0))
+        .expect("scroll to the end");
+    app.wait_for("text:3 / 3 pages")
+        .expect("remember page three");
+
+    app.press("role:button[Toggle PDF]").expect("close");
+    app.wait_for_gone("text:3 / 3 pages", std::time::Duration::from_secs(5))
+        .expect("closed");
+    app.press("role:button[Shrink PDF]")
+        .expect("replace with one page");
+    app.press("role:button[Toggle PDF]")
+        .expect("reopen shrunk PDF");
+    app.wait_until(
+        "page or render error",
+        std::time::Duration::from_secs(5),
+        |screen| screen.shows("1 / 1 pages") || screen.shows("This PDF page could not render."),
+    )
+    .expect("shrunk PDF finished rendering");
+    assert!(
+        app.screen().shows("1 / 1 pages"),
+        "shrunk PDF must render without requesting the discarded pages: {:?}",
+        app.screen().texts(),
+    );
+    app.wait_for("role:image[Page 1]")
+        .expect("the only page is drawn");
+
+    app.press("role:button[Toggle PDF]")
+        .expect("close shrunk PDF");
+    app.wait_for_gone("text:1 / 1 pages", std::time::Duration::from_secs(5))
+        .expect("closed");
+    app.press("role:button[Grow PDF]")
+        .expect("replace with four pages");
+    app.press("role:button[Toggle PDF]")
+        .expect("reopen grown PDF");
+    app.wait_for("text:1 / 4 pages")
+        .expect("grown PDF opens at page one");
+    app.wait_for("role:image[Page 1]")
+        .expect("the first page is drawn");
+}
+
 #[test]
 fn a_document_format_without_a_viewer_says_so_instead_of_nothing() {
     let mut app = start_root(DESKTOP, Root::of::<OpenDocumentCase>());

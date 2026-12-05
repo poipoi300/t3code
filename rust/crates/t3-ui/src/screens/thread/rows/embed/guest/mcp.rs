@@ -1049,6 +1049,152 @@ mod tests {
     }
 
     #[component]
+    fn FullScreenTimeline() -> impl IntoElement {
+        use crate::runtime::{Rt, Shared, backend::Unavailable, host::Choice};
+        use crate::screens::thread::blocks::list::{BlockListOptions, messages_timeline};
+        use crate::screens::thread::timeline::TimelineServices;
+        use crate::state::nav::{Navigator, Route};
+        use t3_client::thread_views::messages_timeline::{
+            MessagesTimelineRowsInput, derive_messages_timeline_rows,
+        };
+
+        crate::theme::install(&Default::default());
+        provide_context(Rt::new(
+            ClientStore::default(),
+            Rc::new(Unavailable("fixture".into())),
+            Choice::Demo,
+        ));
+        provide_context(Navigator::new(Route::Home));
+
+        let count = signal(24);
+        let rows = computed(move || {
+            let timeline_entries = (0..count.get())
+                .map(|index| {
+                    let id = format!("message-{index}");
+                    Rc::new(
+                        serde_json::from_value(json!({
+                            "id": id, "kind": "message", "createdAt": "2026-11-14T12:00:00Z",
+                            "message": {
+                                "id": id, "role": "user", "text": format!("Message {index}"),
+                                "streaming": false, "runId": null, "createdAt": "2026-11-14T12:00:00Z",
+                                "updatedAt": "2026-11-14T12:00:00Z"
+                            }
+                        }))
+                        .expect("timeline entry"),
+                    )
+                })
+                .collect();
+            Shared(Rc::new(derive_messages_timeline_rows(
+                &MessagesTimelineRowsInput {
+                    timeline_entries,
+                    ..Default::default()
+                },
+            )))
+        });
+        let services = TimelineServices::new(ThreadKey {
+            environment: EnvironmentId("env".into()),
+            thread: ThreadId("fullscreen-timeline".into()),
+        });
+        let list = messages_timeline(rows, BlockListOptions::new(&services));
+        let app = frame();
+        let pin = app.pin.expect("messages_timeline provides the app's pin");
+        let control = |label: &'static str, press: Box<dyn Fn()>| {
+            nsh_base::button()
+                .accessibility_label(Some(label.into()))
+                .on_press(press)
+                .child(text(label))
+        };
+        view()
+            .w_full()
+            .h_full()
+            .child(
+                view()
+                    .flex()
+                    .child(control(
+                        "Add message",
+                        Box::new(move || {
+                            count.update(|count| *count += 1);
+                        }),
+                    ))
+                    .child(control(
+                        "Toggle full screen",
+                        Box::new(move || {
+                            let mode = if pin.held() { "inline" } else { "fullscreen" };
+                            app.request_display_mode(mode, true);
+                        }),
+                    )),
+            )
+            .child(text(move || format!("pinned {}", pin.held())))
+            .child(list)
+    }
+
+    #[test]
+    fn messages_timeline_follows_appended_messages_only_while_the_app_is_inline() {
+        fn message_y(app: &Headless, text: &str) -> f32 {
+            app.screen()
+                .layout_nodes()
+                .iter()
+                .find(|node| {
+                    node.text
+                        .as_ref()
+                        .is_some_and(|node| node.text.text == text)
+                })
+                .expect(text)
+                .bounds
+                .origin
+                .y
+                .0
+        }
+
+        let mut app = start::<FullScreenTimeline>();
+        app.wait_for("text:Message 23")
+            .expect("starts at the latest message");
+        assert!(app.settle());
+        let before = message_y(&app, "Message 23");
+
+        app.press("role:button[Add message]")
+            .expect("append while inline");
+        app.wait_for("text:Message 24")
+            .expect("the appended message");
+        assert!(app.settle());
+        assert!(
+            message_y(&app, "Message 23") < before - 1.0,
+            "messages_timeline must scroll to follow the new message while inline"
+        );
+
+        app.press("role:button[Toggle full screen]")
+            .expect("show app");
+        app.wait_for("text:pinned true")
+            .expect("app holds the list");
+        let before = message_y(&app, "Message 24");
+        app.press("role:button[Add message]")
+            .expect("append under the app");
+        assert!(app.settle());
+        assert!(
+            (message_y(&app, "Message 24") - before).abs() <= 1.0,
+            "messages_timeline must stay put under the full-screen app"
+        );
+
+        app.press("role:button[Toggle full screen]")
+            .expect("app goes inline");
+        app.wait_for("text:pinned false")
+            .expect("app releases the list");
+        app.scroll("id:timeline", px(4000.0))
+            .expect("return to the end");
+        app.wait_for("text:Message 25").expect("the held message");
+        assert!(app.settle());
+        let before = message_y(&app, "Message 25");
+        app.press("role:button[Add message]")
+            .expect("append after release");
+        app.wait_for("text:Message 26").expect("the latest message");
+        assert!(app.settle());
+        assert!(
+            message_y(&app, "Message 25") < before - 1.0,
+            "follow resumes"
+        );
+    }
+
+    #[component]
     fn FullScreenUnderQuestion() -> impl IntoElement {
         let app = frame();
         let mode = app.display;
