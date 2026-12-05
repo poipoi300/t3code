@@ -656,7 +656,9 @@ pub async fn prepare_and_start_trial_with_uid(
                 let mut src_os = resolved_db.as_os_str().to_os_string();
                 src_os.push(suffix);
                 let source = std::path::PathBuf::from(src_os);
-                if !suffix.is_empty() && !source.try_exists().map_err(|_| Error::Io)? {
+                if !suffix.is_empty()
+                    && crate::service_launcher::backup::sidecar_metadata(&source)?.is_none()
+                {
                     continue;
                 }
                 let destination = partial.join(format!("database{suffix}"));

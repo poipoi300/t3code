@@ -2,10 +2,11 @@ use crate::{
     Error, Result,
     pinned_runtime::{current_euid, ensure_private_directory, verify_owned_directory},
 };
+use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -88,10 +89,48 @@ pub fn ensure_db_parent_directory(path: &Path, expected_uid: u32) -> Result<()> 
     verify_non_world_writable_owned_dir(path, expected_uid)
 }
 
+/// Whether a `-wal` or `-shm` lookup error means there is no such sidecar. Besides "not found",
+/// that is a name the filesystem rejects (`ENAMETOOLONG`: a 253-byte database name leaves no
+/// room for the suffix under the 255-byte limit), which can never exist, so SQLite never has
+/// that sidecar either. Every other error stays an error.
+fn sidecar_cannot_exist(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::InvalidFilename
+    )
+}
+
+/// The metadata of a database file or sidecar, following links as SQLite does when it opens
+/// one, or `None` when there is none.
+pub(crate) fn sidecar_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if sidecar_cannot_exist(&error) => Ok(None),
+        Err(_) => Err(Error::Io),
+    }
+}
+
+/// The name a restored file is staged under beside its destination:
+/// `.<stem><suffix>.restore-<nonce>`.
+fn restore_staging_name(stem: &OsStr, suffix: &str, nonce: &uuid::Uuid) -> OsString {
+    let mut name = OsString::from(".");
+    name.push(stem);
+    name.push(suffix);
+    name.push(format!(".restore-{nonce}"));
+    name
+}
+
+/// The stem used instead of the database name when `.<name><suffix>.restore-<nonce>` is too
+/// long for the filesystem: a fixed-length key of the name, so a crash leftover can still be
+/// matched to its database.
+fn short_staging_stem(base_bytes: &[u8]) -> String {
+    hex::encode(&Sha256::digest(base_bytes)[..16])
+}
+
 fn matches_db_restore_staging_name(entry_bytes: &[u8], base_bytes: &[u8]) -> bool {
     const MARKER: &[u8] = b".restore-";
     const UUID_LEN: usize = 36;
-    if base_bytes.is_empty() || entry_bytes.len() < 1 + base_bytes.len() + MARKER.len() + UUID_LEN {
+    if base_bytes.is_empty() || entry_bytes.len() < 1 + MARKER.len() + UUID_LEN {
         return false;
     }
     let marker_start = entry_bytes.len() - (MARKER.len() + UUID_LEN);
@@ -110,10 +149,11 @@ fn matches_db_restore_staging_name(entry_bytes: &[u8], base_bytes: &[u8]) -> boo
         return false;
     }
     let stem = &head[1..];
-    if !stem.starts_with(base_bytes) {
-        return false;
-    }
-    matches!(&stem[base_bytes.len()..], b"" | b"-wal" | b"-shm")
+    let short_stem = short_staging_stem(base_bytes);
+    [base_bytes, short_stem.as_bytes()].into_iter().any(|name| {
+        stem.strip_prefix(name)
+            .is_some_and(|rest| matches!(rest, b"" | b"-wal" | b"-shm"))
+    })
 }
 
 pub fn clean_stale_restore_staging_for_db(resolved_db: &Path, expected_uid: u32) {
@@ -263,10 +303,11 @@ pub(crate) fn remove_leftover(path: &Path) -> Result<()> {
 }
 
 /// Removes a stale `-wal` or `-shm` without following a symbolic link, so a link whose target
-/// is gone is removed too. Absent is fine; a directory in its place is refused.
+/// is gone is removed too. Absent (or impossible, see [`sidecar_cannot_exist`]) is fine; a
+/// directory in its place is refused.
 fn remove_stale_sidecar(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if sidecar_cannot_exist(&error) => Ok(()),
         Err(_) => Err(Error::Io),
         Ok(_) => fs::remove_file(path).map_err(|_| Error::Io),
     }
@@ -305,10 +346,8 @@ pub fn database_backup_blocker(
     let mut needed = 0u64;
     for suffix in DB_SUFFIXES {
         let candidate = append_path_suffix(&resolved_db, suffix);
-        match fs::metadata(&candidate) {
-            Ok(meta) => needed = needed.saturating_add(meta.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::Io),
+        if let Some(meta) = sidecar_metadata(&candidate)? {
+            needed = needed.saturating_add(meta.len());
         }
     }
 
@@ -525,12 +564,6 @@ pub fn restore_database_backup_with_uids(
             }
             continue;
         }
-        let mut staged_name = OsString::from(".");
-        staged_name.push(base_name);
-        staged_name.push(suffix);
-        staged_name.push(format!(".restore-{nonce}"));
-        let staged = target_parent.join(staged_name);
-
         let mut src_open = fs::OpenOptions::new();
         src_open.read(true);
         #[cfg(unix)]
@@ -558,7 +591,21 @@ pub fn restore_database_backup_with_uids(
             use std::os::unix::fs::OpenOptionsExt;
             dst_open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut dst_file = dst_open.open(&staged).map_err(|_| Error::Io)?;
+        let staged = target_parent.join(restore_staging_name(base_name, suffix, &nonce));
+        let (staged, mut dst_file) = match dst_open.open(&staged) {
+            Ok(file) => (staged, file),
+            Err(error) if error.kind() == ErrorKind::InvalidFilename => {
+                let short_stem = short_staging_stem(base_name.as_encoded_bytes());
+                let staged = target_parent.join(restore_staging_name(
+                    OsStr::new(&short_stem),
+                    suffix,
+                    &nonce,
+                ));
+                let file = dst_open.open(&staged).map_err(|_| Error::Io)?;
+                (staged, file)
+            }
+            Err(_) => return Err(Error::Io),
+        };
         let copied_ok = std::io::copy(&mut src_file, &mut dst_file)
             .and_then(|_| {
                 #[cfg(unix)]
