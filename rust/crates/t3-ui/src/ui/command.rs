@@ -370,7 +370,7 @@ fn dialog_transition(motion: Motion, open: bool, popup: bool) -> Animation {
 pub fn command_dialog<E: IntoElement>(
     open: Signal<bool>,
     label: impl Into<Text>,
-    children: impl Fn() -> E + 'static,
+    popup: impl Fn() -> (nsh_core::element::View, E) + 'static,
 ) -> impl IntoElement {
     let label = label.into();
     let mounted = signal(false);
@@ -416,7 +416,8 @@ pub fn command_dialog<E: IntoElement>(
                 backdrop_motion,
             });
             let label = label.clone();
-            crate::ui::dialog::modal_layer()
+            let (backdrop, content) = popup();
+            crate::ui::dialog::modal_layer(backdrop)
                 .label(move || label.resolve())
                 // Keep the native layer alive until both explicit CSS-equivalent tracks end.
                 .animation(ModalAnimation::None)
@@ -432,7 +433,7 @@ pub fn command_dialog<E: IntoElement>(
                 })
                 .w_full()
                 .h_full()
-                .child(children())
+                .child(content)
         })
     })
 }
@@ -449,7 +450,7 @@ pub fn command_dialog_trigger(
         .child(children)
 }
 
-pub fn command_dialog_backdrop(on_pointer_down: impl Fn() + 'static) -> impl IntoElement {
+pub fn command_dialog_backdrop(on_pointer_down: impl Fn() + 'static) -> nsh_core::element::View {
     // index.css `.dialog-backdrop`; explicit native tracks supply starting/ending opacity.
     let dialog = use_context::<DialogScope>();
     let backdrop_motion = dialog.map_or_else(motion, |dialog| dialog.backdrop_motion);
@@ -512,18 +513,20 @@ fn viewport_padding(height: f32, titlebar: f32, compact: bool) -> (f32, f32) {
 pub fn command_dialog_popup(
     children: impl IntoElement,
     on_backdrop_pointer_down: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> (nsh_core::element::View, impl IntoElement) {
     // index.css `.dialog-glass`; NSH exposes no shared nested-dialog count.
     // Glass opacity/saturation use the stock values: theme only exports length/colour tokens.
     // Explicit motion tracks replace CSS start/end styles; app-region/will-change are omitted.
     let dialog = use_context::<DialogScope>();
     let popup_motion = dialog.map_or_else(motion, |dialog| dialog.popup_motion);
-    view().w_full().h_full().child(command_dialog_backdrop(on_backdrop_pointer_down))
+    let backdrop = command_dialog_backdrop(on_backdrop_pointer_down);
+    let content = view().w_full().h_full()
         .child(command_dialog_viewport(view()
             .app_class(tw("relative flex min-h-0 w-full min-w-0 flex-col outline-none rounded-2xl border border-contrast-foreground/10 dark:border-white/8 bg-background/80 backdrop-blur-[12px] dark:backdrop-blur-[16px] backdrop-saturate-[1.14] dark:backdrop-saturate-[1.08] shadow-[0_24px_64px_-24px_rgb(0_0_0/65%)] dark:inset-shadow-[0_1px_rgb(255_255_255/4%)] dark:shadow-[0_24px_72px_-20px_rgb(0_0_0/90%)] pointer-events-auto max-h-105 max-w-xl text-foreground"))
             .bind_motion(&popup_motion)
             .pointer_events(move || if dialog.is_some_and(|dialog| !dialog.open.get()) { PointerEvents::None } else { PointerEvents::Auto })
-            .child(children)))
+            .child(children)));
+    (backdrop, content)
 }
 
 /// Input is always lg. A start addon replaces Search (for example, a submenu Back button).

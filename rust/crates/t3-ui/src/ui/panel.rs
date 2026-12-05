@@ -108,7 +108,16 @@ pub fn right_panel_sheet(
         let backdrop_press = on_close.clone();
         let escape = on_close.clone();
         // NSH's styled modal supplies focus containment/restoration; its Sheet has no title slot.
-        crate::ui::dialog::modal_layer()
+        let backdrop = overlay()
+            .inset_0()
+            .app_class(tw("bg-background/60 backdrop-blur-xs"))
+            .bind_opacity(&progress)
+            .on_press(move || {
+                if open.get_untracked() {
+                    backdrop_press();
+                }
+            });
+        crate::ui::dialog::modal_layer(backdrop)
             .label(move || SharedString::from(t("Workspace panel")))
             .animation(ModalAnimation::None)
             .close_on_escape(false)
@@ -119,20 +128,6 @@ pub fn right_panel_sheet(
                     cancel();
                 }
             })
-            // SheetPortal / SheetViewport are native overlay layers, rather than DOM wrappers.
-            .child(
-                overlay()
-                    .inset_0()
-                    .focusable(false)
-                    // Transition classes become finite native bindings; z-order is the modal's.
-                    .app_class(tw("bg-background/60 backdrop-blur-xs"))
-                    .bind_opacity(&progress)
-                    .on_press(move || {
-                        if open.get_untracked() {
-                            backdrop_press();
-                        }
-                    }),
-            )
             .child(
                 overlay()
                     // wco's topbar margin/height becomes NSH's reactive title-bar inset.

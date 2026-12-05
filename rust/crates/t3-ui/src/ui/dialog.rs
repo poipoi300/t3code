@@ -655,8 +655,8 @@ pub(crate) fn has_mounted_modal() -> bool {
     global::<MountedModalLayers>().with(|count| count.0 != 0)
 }
 
-/// Keep window-level fallback keys out of a modal for its entire mounted lifetime.
-pub(crate) fn modal_layer() -> nsh_core::element::Modal {
+/// Mount a modal with a pointer-only backdrop and suppress window-level fallback keys.
+pub(crate) fn modal_layer(backdrop: impl Interactive) -> nsh_core::element::Modal {
     let count = global::<MountedModalLayers>();
     count.update(|count| count.0 += 1);
     cleanup(move || {
@@ -664,21 +664,15 @@ pub(crate) fn modal_layer() -> nsh_core::element::Modal {
             count.update(|count| count.0 -= 1);
         }
     });
-    nsh_base::dialog()
-}
-
-/// Installs a custom backdrop before the modal content and keeps it out of Tab order.
-pub(crate) fn modal_layer_with_backdrop(
-    backdrop: nsh_core::element::View,
-) -> nsh_core::element::Modal {
-    modal_layer().child(backdrop.focusable(false))
+    // The last binding takes precedence over a caller's reactive focusability.
+    nsh_base::dialog().child(backdrop.focusable(|| false))
 }
 
 pub fn dialog_portal(
     state: DialogState,
     options: PopupOptions,
     popup_ref: ElementRef,
-    backdrop: impl IntoElement,
+    backdrop: impl Interactive,
     viewport: impl IntoElement,
 ) -> impl IntoElement {
     dialog_portal_with_popup_focus(
@@ -694,11 +688,11 @@ fn dialog_portal_with_popup_focus(
     state: DialogState,
     options: PopupOptions,
     focus_popup: impl Fn() + 'static,
-    backdrop: impl IntoElement,
+    backdrop: impl Interactive,
     viewport: impl IntoElement,
 ) -> impl IntoElement {
     // Native modal cancellation is mediated so its layer remains mounted for the 200 ms exit.
-    modal_layer()
+    modal_layer(backdrop)
         .role(if state.alert {
             AccessibilityRole::AlertDialog
         } else {
@@ -741,7 +735,6 @@ fn dialog_portal_with_popup_focus(
                 .with(|source| source.as_ref().map(|f| f().resolve()).unwrap_or_default())
         })
         .app_class(tw("w-full h-full"))
-        .child(backdrop)
         .child(viewport)
 }
 
@@ -755,7 +748,6 @@ fn backdrop_surface(state: DialogState, variant: Variant) -> nsh_core::element::
             "dialog-backdrop"
         })
         .accessible(false)
-        .focusable(false)
         .window_drag(false)
         .on_press(move || {
             if !state.alert {
@@ -771,15 +763,15 @@ fn backdrop_surface(state: DialogState, variant: Variant) -> nsh_core::element::
         ])))
 }
 
-pub fn dialog_backdrop(state: DialogState, variant: Variant) -> impl IntoElement {
-    backdrop_surface(state, variant)
+pub fn dialog_backdrop(state: DialogState, variant: Variant) -> impl Interactive {
+    backdrop_surface(state, variant).focusable(false)
 }
 
 pub use dialog_backdrop as dialog_overlay;
 
 /// Port of alert-dialog.tsx AlertDialogBackdrop.
-pub fn alert_dialog_backdrop(state: DialogState) -> impl IntoElement {
-    backdrop_surface(state, Variant::Default)
+pub fn alert_dialog_backdrop(state: DialogState) -> impl Interactive {
+    dialog_backdrop(state, Variant::Default)
 }
 
 pub use alert_dialog_backdrop as alert_dialog_overlay;
@@ -1060,4 +1052,71 @@ pub fn dialog_panel<M>(state: DialogState, children: impl IntoChild<M>) -> impl 
             })
             .child(children),
     )
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+    use nsh_core::platform::{Idiom, Os};
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn ModalFixture() -> impl IntoElement {
+        let open = signal(true);
+        let activations = signal(0);
+        let focused = signal(false);
+        view()
+            .w_full()
+            .h_full()
+            .child(text(move || format!("Activations: {}", activations.get())))
+            .child(when(focused, || text("Control focused")))
+            .child(when(open, move || {
+                let control = element_ref();
+                let backdrop = view()
+                    .test_id("backdrop")
+                    .absolute()
+                    .inset_0()
+                    .focusable(|| true)
+                    .on_press(move || open.set(false));
+                modal_layer(backdrop)
+                    .w_full()
+                    .h_full()
+                    .animation(ModalAnimation::None)
+                    .on_open(move || control.focus())
+                    .child(
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .element_ref(&control)
+                            .on_focus(move || focused.set(true))
+                            .w(px(100.0))
+                            .h(px(40.0))
+                            .on_press(move || activations.update(|count| *count += 1))
+                            .child(text("Activate")),
+                    )
+            }))
+    }
+
+    #[test]
+    fn modal_layer_keeps_a_pressable_backdrop_out_of_tab_order() {
+        let mut config = EngineConfig::new(Root::of::<ModalFixture>());
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("start modal fixture");
+        app.wait_for("Control focused")
+            .expect("focus the control when the modal opens");
+        app.press_key("enter")
+            .expect("activate the focused control");
+        app.wait_for("Activations: 1")
+            .expect("start with the control focused");
+
+        app.press_key("shift+tab")
+            .expect("wrap to the only control");
+        app.press_key("enter").expect("activate the control");
+        app.wait_for("Activations: 2")
+            .expect("keyboard focus skipped the backdrop");
+        app.press("id:backdrop").expect("dismiss by pointer");
+        app.wait_for_gone("Activate", nsh_testing::WAIT)
+            .expect("the backdrop still dismisses the modal");
+    }
 }

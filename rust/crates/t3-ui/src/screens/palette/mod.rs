@@ -313,7 +313,7 @@ pub fn command_palette(children: impl IntoElement) -> impl IntoElement {
     })
 }
 
-fn command_palette_dialog(palette: Palette) -> impl IntoElement {
+fn command_palette_dialog(palette: Palette) -> (nsh_core::element::View, impl IntoElement) {
     palette.presence.update(|presence| presence.0 += 1);
     cleanup(move || {
         if let Some(presence) = palette.presence.try_get() {

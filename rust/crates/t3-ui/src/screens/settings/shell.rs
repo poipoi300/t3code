@@ -778,7 +778,7 @@ pub fn app_route_modal(
         .app_class(tw(
             "fixed inset-0 z-50 bg-background/60 dark:bg-background/64 backdrop-blur-[4px]",
         ));
-    crate::ui::dialog::modal_layer_with_backdrop(backdrop)
+    crate::ui::dialog::modal_layer(backdrop)
         .role(AccessibilityRole::Dialog)
         .label(label)
         .animation(if reduce_motion() {

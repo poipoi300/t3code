@@ -268,12 +268,11 @@ pub fn sheet_portal<M>(
     });
     // Base Sheet exposes no accessible title, focus trap, keepMounted, duration or 32px tween.
     // Its Dialog/modal supplies focus behavior; explicit overlays transcribe the web sheet.
-    crate::ui::dialog::modal_layer().label(move || state.title.get().resolve())
+    crate::ui::dialog::modal_layer(sheet_backdrop(state, progress)).label(move || state.title.get().resolve())
         .accessibility_description(move || state.description.get().map(|d| d.resolve()).unwrap_or_default())
         .animation(ModalAnimation::None).close_on_escape(false)
         .close_on_backdrop_press(false).close_on_swipe(false)
         .on_cancel(move || state.set_open(false))
-        .child(sheet_backdrop(state, progress))
         .child(sheet_viewport(options.side, options.variant,
             overlay().element_ref(&popup_ref).test_id("sheet-popup")
                 .label(move || state.title.get().resolve())
@@ -341,7 +340,7 @@ fn SheetKeyboard(props: SheetKeyboardProps) -> impl IntoElement {
         .child(props.children)
 }
 
-pub fn sheet_backdrop(state: SheetState, progress: AnimatedValue) -> impl IntoElement {
+pub fn sheet_backdrop(state: SheetState, progress: AnimatedValue) -> impl Interactive {
     overlay()
         .inset_0()
         .focusable(false)
