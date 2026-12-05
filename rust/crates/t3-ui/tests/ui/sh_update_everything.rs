@@ -106,16 +106,54 @@ const HOSTILE_ITEMS: &[&str] = &[
     "Local [passwd](file:///etc/passwd) stays text",
 ];
 
+/// Unsafe link schemes in other spellings; each must stay text.
+const HOSTILE_LINKS: &[(&str, &str)] = &[
+    ("Mixed [cased](JaVaScRiPt:alert(1)) stays text", "cased"),
+    ("Script [vb](vbscript:msgbox(1)) stays text", "vb"),
+    (
+        "Inline [blob](data:text/html;base64,PHNjcmlwdD4=) stays text",
+        "blob",
+    ),
+    (
+        "Auto <javascript:alert(2)> stays text",
+        "javascript:alert(2)",
+    ),
+];
+
+/// Emphasis nested `levels` deep with alternating delimiters: no run of delimiters or brackets
+/// gives the depth away before parsing, so only the parsed document's depth budget sees it.
+fn alternating_emphasis(levels: usize) -> String {
+    let marks = |level: usize| if level.is_multiple_of(2) { '*' } else { '_' };
+    let mut text = String::new();
+    for level in 0..levels {
+        text.push(marks(level));
+        text.push_str("x ");
+    }
+    text.push_str("core");
+    for level in (0..levels).rev() {
+        text.push_str(" x");
+        text.push(marks(level));
+    }
+    text
+}
+
 fn hostile_notes() -> Value {
     let mut items: Vec<Value> = HOSTILE_ITEMS.iter().map(|item| json!(item)).collect();
     items.push(json!(format!("{}deep", ">".repeat(400))));
     items.push(json!(format!("Huge {}", "A".repeat(3 * 1024 * 1024))));
+    let mut older = vec![json!("Older change")];
+    older.extend(HOSTILE_LINKS.iter().map(|(item, _)| json!(item)));
+    older.push(json!(alternating_emphasis(20)));
+    let total = older.len();
+    let mut releases = vec![
+        json!({"version": "1.2.0", "items": items, "totalItems": 30}),
+        json!({"version": "1.1.0", "items": older, "totalItems": total}),
+    ];
+    // A feed of a hundred more releases shows six and counts the rest.
+    releases.extend((0..100).map(|n| json!({"version": format!("0.9.{n}"), "items": [format!("Filler {n}")], "totalItems": 1})));
     json!({
         "availableVersion": "1.2.0",
-        "releaseNotes": [
-            {"version": "1.2.0", "items": items, "totalItems": 30},
-            {"version": "1.1.0", "items": ["Older change"], "totalItems": 1}
-        ],
+        "releaseNotes": releases,
         "omittedReleaseCount": 2
     })
 }
@@ -149,6 +187,14 @@ fn DesktopFixture(props: DesktopProps) -> impl IntoElement {
             json!({"availableVersion":"1.2.0","downloadedVersion":"1.2.0"}),
         ),
         desktop_state("available", json!({"availableVersion":"1.2.0"})),
+        desktop_state(
+            "downloaded",
+            json!({"availableVersion":"1.2.0","downloadedVersion":"1.2.0","notAppliedVersion":"1.2.0"}),
+        ),
+        desktop_state(
+            "downloaded",
+            json!({"availableVersion":"1.3.0","downloadedVersion":"1.3.0","notAppliedVersion":"1.3.0"}),
+        ),
     ];
     let state = signal(Some(states[props.initial].clone()));
     let calls = Rc::new(RefCell::new(Vec::new()));
@@ -159,7 +205,10 @@ fn DesktopFixture(props: DesktopProps) -> impl IntoElement {
             state,
         }),
     });
-    for (index, key) in ["1", "2", "3", "4", "5", "6"].into_iter().enumerate() {
+    for (index, key) in ["1", "2", "3", "4", "5", "6", "7", "8"]
+        .into_iter()
+        .enumerate()
+    {
         let next = states[index].clone();
         on_key(&format!("ctrl+shift+{key}"), move |_| {
             state.set(Some(next.clone()))
@@ -224,11 +273,35 @@ fn release_notes_show_hostile_markdown_inertly() {
     );
     assert_eq!(app.screen().count("text:/tracker/"), Ok(1));
     assert_eq!(app.screen().count("text:/^>{400}deep$/"), Ok(1));
+    for (_, inert) in HOSTILE_LINKS {
+        assert_eq!(
+            app.screen().count(&format!("role:link[{inert}]")),
+            Ok(0),
+            "{inert} stayed a link"
+        );
+        assert_eq!(
+            app.screen()
+                .count(&format!("text:/{}/", regex_escape(inert))),
+            Ok(1),
+            "{inert} text"
+        );
+    }
+    // Nesting past the parsed document's budget is shown as written, not built.
+    assert_eq!(
+        app.screen().count(&format!(
+            "text:/^{}$/",
+            regex_escape(&alternating_emphasis(20))
+        )),
+        Ok(1)
+    );
+    // Six releases of 102: the other 96 join the feed's 2 on GitHub.
+    assert!(app.screen().shows("Filler 3"));
+    assert!(!app.screen().shows("Filler 4"));
     // The 3 MiB entry is cut to its budget.
     assert_eq!(app.screen().count("text:/^Huge A{900,1000}…$/"), Ok(1));
     // 30 entries, 8 shown: the rest are on GitHub; so are the 2 older releases.
     assert!(app.screen().shows("22 more changes on GitHub"));
-    assert!(app.screen().shows("2 older releases on GitHub"));
+    assert!(app.screen().shows("98 older releases on GitHub"));
     assert!(app.screen().shows("View release on GitHub"));
 
     app.press("role:link[click]").ok();
@@ -243,6 +316,17 @@ fn release_notes_show_hostile_markdown_inertly() {
             "https://github.com/pingdotgg/t3code/releases/tag/v1.2.0".to_owned()
         ]
     );
+}
+
+fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$/".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[test]
@@ -301,6 +385,27 @@ fn a_finished_download_toasts_and_install_asks_first() {
     app.press_key("ctrl+shift+w").expect("inspect");
     app.wait_for("download, install 1.2.0")
         .expect("installed the downloaded version");
+}
+
+#[test]
+fn an_update_that_did_not_apply_says_so_once_per_version() {
+    let mut app = desktop(1);
+    app.wait_for("id:desktop-update-icon-idle").expect("idle");
+    app.press_key("ctrl+shift+7").expect("1.2.0 did not apply");
+    app.wait_for("Update did not apply").expect("notice");
+    assert!(
+        app.screen()
+            .shows("T3 Code is still on 1.0.0. Install 1.2.0 again from the update button.")
+    );
+    // The updater repeating the same version does not repeat the notice.
+    app.press_key("ctrl+shift+2").expect("idle");
+    app.press_key("ctrl+shift+7").expect("1.2.0 again");
+    app.settle();
+    assert_eq!(app.screen().count("text:/^Update did not apply$/"), Ok(1));
+    // A later version that does not apply says so again.
+    app.press_key("ctrl+shift+8").expect("1.3.0 did not apply");
+    app.wait_for("T3 Code is still on 1.0.0. Install 1.3.0 again from the update button.")
+        .expect("second notice");
 }
 
 const MANAGED_UPDATE: &str = "server.updateServerWithProgress";

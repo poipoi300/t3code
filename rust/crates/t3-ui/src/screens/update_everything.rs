@@ -51,8 +51,8 @@ use t3_client::{
 use t3_contracts::ipc::{DesktopUpdateStateSchema, DesktopUpdateStatusSchema};
 
 use super::desktop_update::{
-    DesktopUpdateHandle, StatusIcon, desktop_update_here, release_notes_panel, release_repository,
-    report_update_error, show_downloaded_toast, status_icon,
+    DesktopUpdateHandle, StatusIcon, desktop_update_here, notify_not_applied, release_notes_panel,
+    release_repository, report_update_error, show_downloaded_toast, status_icon,
 };
 use crate::i18n::{Text, Value, t, tr};
 use crate::runtime::services::links::link_opener_here;
@@ -812,9 +812,12 @@ fn capsule<P: Platform + Clone + 'static>(
                                 )),
                             ),
                     )
-                    .child(machine.failure.clone().map(|failure| {
-                        text(failure).app_class(tw("wrap-anywhere text-muted-foreground"))
-                    })),
+                    .child(
+                        machine
+                            .failure
+                            .clone()
+                            .map(|failure| text(failure).app_class(tw("text-muted-foreground"))),
+                    ),
             );
         }
         rows.into_element()
@@ -1116,6 +1119,14 @@ pub fn sidebar_update_control<P: Platform + Clone + 'static>(
     let desktop_state: Signal<Option<DesktopUpdateStateSchema>> = desktop
         .as_ref()
         .map_or_else(|| signal(None), |handle| handle.state);
+    // `startDesktopUpdateLaunchNotice`: an update that installed but did not apply says so once.
+    effect(move || {
+        desktop_state.with(|state| {
+            if let Some(state) = state {
+                untracked(|| notify_not_applied(state, version));
+            }
+        })
+    });
     let tick = signal(0_u64);
     let mut changes = client.changes();
     watch(async move {

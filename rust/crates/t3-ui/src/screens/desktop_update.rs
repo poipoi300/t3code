@@ -179,6 +179,41 @@ pub fn show_downloaded_toast(opener: LinkOpener, state: &DesktopUpdateStateSchem
     });
 }
 
+thread_local! {
+    /// The version "Update did not apply" was last shown for (`notifiedNotAppliedVersion`).
+    static NOTIFIED_NOT_APPLIED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `startDesktopUpdateLaunchNotice`'s toast: once per version the updater reports it installed
+/// but did not apply. `app_version` is this app's version, as the web shows `APP_VERSION`.
+pub fn notify_not_applied(state: &DesktopUpdateStateSchema, app_version: Option<&str>) {
+    let Some(version) = state.not_applied_version.clone() else {
+        return;
+    };
+    let fresh = NOTIFIED_NOT_APPLIED.with_borrow_mut(|seen| {
+        let fresh = seen.as_ref() != Some(&version);
+        *seen = Some(version.clone());
+        fresh
+    });
+    if !fresh {
+        return;
+    }
+    let current = app_version.unwrap_or(&state.current_version).to_owned();
+    toast_manager().add(stacked_thread_toast(ToastOptions {
+        variant: Variant::Error,
+        title: Text::from("Update did not apply"),
+        description: Some(Text::content(tr(
+            "T3 Code is still on {current}. Install {version} again from the update button.",
+            &[
+                ("current", Value::Text(current)),
+                ("version", Value::Text(version)),
+            ],
+        ))),
+        ..ToastOptions::default()
+    }));
+}
+
 /// Reports an updater failure as the sidebar does (`toastUpdateError`).
 pub fn report_update_error(title: &'static str, description: String) {
     toast_manager().add(stacked_thread_toast(ToastOptions {
@@ -342,7 +377,7 @@ pub fn guarded_note_document(source: &str, accept: &dyn Fn(&str) -> bool) -> Opt
 fn note_classes() -> nsh_base::text_view::TextViewClasses {
     let mut classes = crate::screens::thread::markdown::base::chat_markdown_classes();
     classes.root = Some(tw(
-        "w-full min-w-0 gap-1 text-xs leading-5 text-popover-foreground wrap-anywhere",
+        "w-full min-w-0 gap-1 text-xs leading-5 text-popover-foreground",
     ));
     classes
 }
@@ -352,9 +387,7 @@ pub fn note_text(note: &NoteText) -> AnyElement {
     let opener = link_opener_here();
     let plain = |value: &str| {
         text(SharedString::from(value.to_owned()))
-            .app_class(tw(
-                "text-xs leading-5 text-popover-foreground wrap-anywhere",
-            ))
+            .app_class(tw("text-xs leading-5 text-popover-foreground"))
             .into_element()
     };
     let source = match note {
