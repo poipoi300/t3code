@@ -136,6 +136,9 @@ impl<P: Platform + 'static> super::attachment_intake::AttachmentDraftOwner
     }
 }
 
+/// The draft a stash cleanup writes, if it writes one.
+pub(super) struct StashCleanup(Option<Value>);
+
 impl<P: Platform + 'static> ComposerDraftService<P> {
     pub fn new(platform: Rc<P>) -> Self {
         let baseline = empty();
@@ -450,10 +453,19 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     /// Stage removal of the saved draft content in the same transaction as the stash.
     /// Hold the draft writer through the commit and in-memory edit so a local flush cannot
     /// put the old draft back. The storage condition covers writes from other windows.
+    /// Once the transaction commits, pass the returned cleanup to
+    /// [`Self::stash_cleanup_committed`].
     pub(super) async fn prepare_stash_cleanup(
         &self,
         id: &str,
-    ) -> Result<(futures::lock::MutexGuard<'_, ()>, StorageTransaction), ClientError> {
+    ) -> Result<
+        (
+            futures::lock::MutexGuard<'_, ()>,
+            StorageTransaction,
+            StashCleanup,
+        ),
+        ClientError,
+    > {
         let guard = self.writing.lock().await;
         let key = storage_key(DraftFormat::Web);
         let expected = self
@@ -481,6 +493,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             }],
             ..Default::default()
         };
+        let mut cleanup = StashCleanup(None);
         if saved.is_some() {
             let mut state = stored.state().clone();
             web_models::clear_content(&mut state, id);
@@ -495,12 +508,32 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 draft.insert("cursor".into(), json!(0));
             }
             let cleared = stored.replace_current_web_state(state)?;
+            cleanup = StashCleanup(Some(cleared.state()["draftsByThreadKey"][id].clone()));
             transaction.ordinary.push(StorageWrite {
                 key,
                 value: Some(cleared.encode_web_record()?),
             });
         }
-        Ok((guard, transaction))
+        Ok((guard, transaction, cleanup))
+    }
+
+    /// Records that storage now holds the cleared draft, so the next flush compares this
+    /// window's edits with what storage holds rather than with the draft before the stash.
+    pub(super) fn stash_cleanup_committed(
+        &self,
+        id: &str,
+        cleanup: StashCleanup,
+    ) -> Result<(), ClientError> {
+        let Some(draft) = cleanup.0 else {
+            return Ok(());
+        };
+        let mut state = self.baseline.borrow().state().clone();
+        state["draftsByThreadKey"][id] = draft.clone();
+        let next = self.baseline.borrow().replace_current_web_state(state)?;
+        *self.baseline.borrow_mut() = next;
+        self.baseline_live.borrow_mut()["draftsByThreadKey"][id] =
+            web_drafts::hydrate_stored(id, &draft);
+        Ok(())
     }
 
     pub async fn load(&self) -> Result<(), ClientError> {

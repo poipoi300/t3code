@@ -429,10 +429,10 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             .await;
             let mut retry = true;
             let mut revision = captured.revision;
-            let (stash, outcome, draft_writer) =
+            let (stash, outcome, draft_writer, cleanup) =
                 loop {
                     let stored = read(&this.platform).await?;
-                    let (draft_writer, mut transaction) =
+                    let (draft_writer, mut transaction, cleanup) =
                         drafts.prepare_stash_cleanup(&key).await?;
                     if !this.snapshot().can_stash || this.key()? != key {
                         return Err(ClientError::Cancelled);
@@ -472,15 +472,19 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                             retry = false;
                         }
                         Some(error) => return Err(error),
-                        None => break (stash, outcome, draft_writer),
+                        None => break (stash, outcome, draft_writer, cleanup),
                     }
                 };
             this.state.publish(stash.entries);
             this.state.revision.set(this.state.revision.get() + 1);
-            let cleared = drafts.update(|document| {
-                clear_stashed_content(document, &key, &raw);
-                Ok(())
-            });
+            let cleared = drafts
+                .stash_cleanup_committed(&key, cleanup)
+                .and_then(|()| {
+                    drafts.update(|document| {
+                        clear_stashed_content(document, &key, &raw);
+                        Ok(())
+                    })
+                });
             drop(draft_writer);
             let saved = match cleared {
                 Ok(_) => drafts.flush().await.map(|_| ()),

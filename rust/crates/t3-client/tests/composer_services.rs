@@ -2918,3 +2918,115 @@ fn recompressed_jpeg_restores_pixels_in_exif_orientation() {
     let [red, _, blue] = pixels.get_pixel(8, 27).0;
     assert!(blue > 180 && red < 80, "blue should be on the bottom");
 }
+
+#[test]
+fn an_edit_back_to_the_saved_draft_during_a_stash_is_kept() {
+    use t3_client::thread_views::composer::{target::ComposerTarget, web_content};
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let thread = window_thread("a");
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    drafts.set_prompt(&thread, "Hi".into(), 2).unwrap();
+    let flush = drafts.clone();
+    h.run(async move { flush.flush().await }).unwrap();
+    drafts.set_prompt(&thread, "Hi there".into(), 8).unwrap();
+    drafts
+        .update(|document| {
+            let image = draft_image("a", "a.gif", STASH_GIF.into());
+            web_content::add_images(document, "env:a", &[image], false);
+            Ok(())
+        })
+        .unwrap();
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+
+    // The user types the last saved text back while the stash write is held.
+    drafts.set_prompt(&thread, "Hi".into(), 2).unwrap();
+    release.send(()).unwrap();
+    h.settle();
+    result
+        .try_recv()
+        .unwrap()
+        .expect("stash committed")
+        .unwrap();
+
+    assert_eq!(stash.snapshot().entries[0].prompt, "Hi there");
+    let reloaded = stash_runtime(&h);
+    h.settle();
+    for drafts in [drafts, reloaded.composer_drafts()] {
+        assert_eq!(&*drafts.view(&thread).prompt, "Hi");
+    }
+}
+
+#[test]
+fn a_plain_stash_moves_the_reply_into_the_entry() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let thread = window_thread("a");
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    h.settle();
+    seed_window_draft(&runtime, "a");
+    let drafts = runtime.composer_drafts();
+    drafts
+        .update(|document| {
+            document["draftsByThreadKey"]["env:a"]["replyTo"] = json!({
+                "version": 1, "kind": "response", "contextId": "response_old",
+                "label": "Response", "itemId": "item",
+                "citation": {"version": 1, "environmentId": "env", "threadId": "a",
+                    "messageId": "message", "text": "quote", "start": 0, "end": 5,
+                    "prefix": "", "suffix": ""},
+            });
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+
+    let records = &stash.snapshot().entries[0].metadata["records"];
+    assert!(
+        records
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["contextId"] == "response_old")
+    );
+    let reloaded = stash_runtime(&h);
+    h.settle();
+    for drafts in [drafts, reloaded.composer_drafts()] {
+        let document = drafts.document();
+        assert!(document.borrow()["draftsByThreadKey"]["env:a"]["replyTo"].is_null());
+    }
+}
+
+#[test]
+fn a_draft_another_window_saves_after_a_stash_reaches_this_window() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let thread = window_thread("a");
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+    h.settle();
+    seed_window_draft(&runtime, "a");
+    let drafts = runtime.composer_drafts();
+    let flush = drafts.clone();
+    h.run(async move { flush.flush().await }).unwrap();
+    h.run(stash.stash_current()).unwrap();
+    assert_eq!(&*drafts.view(&thread).prompt, "");
+
+    let other = stash_runtime(&h);
+    h.settle();
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .set_prompt(&thread, "From b".into(), 6)
+        .unwrap();
+    h.run(async move { other_drafts.flush().await }).unwrap();
+    let load = drafts.clone();
+    h.run(async move { load.load().await }).unwrap();
+    assert_eq!(&*drafts.view(&thread).prompt, "From b");
+}
