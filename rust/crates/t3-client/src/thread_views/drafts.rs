@@ -321,6 +321,32 @@ pub fn merge_web_states(
     }
     Ok(Value::Object(merged))
 }
+
+pub(super) fn merge_web_states_for_save(
+    stored: &Value,
+    local: &Value,
+    baseline: &Value,
+) -> Result<Value, ClientError> {
+    let mut merged = merge_web_states(stored, local, baseline)?;
+    for (id, session) in local["draftThreadsByThreadKey"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let draft = &local["draftsByThreadKey"][id];
+        if merged["draftThreadsByThreadKey"].get(id).is_none()
+            && merged["promotedDraftRedirects"].get(id).is_none()
+            && Some(draft) != baseline["draftsByThreadKey"].get(id)
+            && web_has_user_content(draft)
+        {
+            // An empty session may have been pruned since this window loaded it.
+            // A newly saved draft row needs its session to be reachable on restart.
+            merged["draftThreadsByThreadKey"][id] = session.clone();
+        }
+    }
+    Ok(merged)
+}
+
 pub struct WebDraftPersistence {
     baseline: SavedDraftDocument,
     pending: Option<(SavedDraftDocument, u64)>,
@@ -364,7 +390,7 @@ impl WebDraftPersistence {
             .transpose()?;
         let mut state = if let Some(stored) = decoded {
             let stored = stored.migrate_web("1970-01-01T00:00:00.000Z")?;
-            merge_web_states(stored.state(), local.state(), self.baseline.state())?
+            merge_web_states_for_save(stored.state(), local.state(), self.baseline.state())?
         } else {
             local.state().clone()
         };
@@ -615,6 +641,42 @@ mod tests {
         assert_eq!(merged["draftsByThreadKey"]["c"]["prompt"], "new");
         assert!(merged.get("stickyActiveProvider").is_none());
     }
+    #[test]
+    fn a_save_only_recreates_missing_sessions_for_new_user_content() {
+        let id = "draft";
+        let mut baseline = current()["state"].clone();
+        let session = json!({"threadId": "reserved"});
+        baseline["draftThreadsByThreadKey"][id] = session.clone();
+        baseline["draftsByThreadKey"][id] = json!({"prompt": "Old text"});
+        let mut local = baseline.clone();
+        let mut stored = current()["state"].clone();
+        let session_after_save = |stored: &Value, local: &Value| {
+            merge_web_states_for_save(stored, local, &baseline).unwrap()["draftThreadsByThreadKey"]
+                .get(id)
+                .cloned()
+        };
+
+        assert_eq!(session_after_save(&stored, &local), None, "unchanged draft");
+        local["draftsByThreadKey"][id] = json!({"runtimeMode": "full-access"});
+        assert_eq!(
+            session_after_save(&stored, &local),
+            None,
+            "mode without content"
+        );
+        local["draftsByThreadKey"][id] = json!({"prompt": "Typed here"});
+        assert_eq!(session_after_save(&stored, &local), Some(session));
+
+        let newer_session = json!({"threadId": "new-reservation"});
+        stored["draftThreadsByThreadKey"][id] = newer_session.clone();
+        assert_eq!(session_after_save(&stored, &local), Some(newer_session));
+
+        stored["draftThreadsByThreadKey"] = json!({});
+        stored["promotedDraftRedirects"] = json!({
+            id: {"environmentId": "env", "threadId": "real-thread"}
+        });
+        assert_eq!(session_after_save(&stored, &local), None, "promoted draft");
+    }
+
     #[test]
     fn flush_reads_latest_stored_and_updates_only_after_commit() {
         block_on(async {

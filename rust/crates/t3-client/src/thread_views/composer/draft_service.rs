@@ -6,8 +6,8 @@ use crate::{
         Platform, PlatformEvent, StorageArea, StorageCondition, StorageTransaction, StorageWrite,
     },
     thread_views::drafts::{
-        DraftFormat, SavedDraftDocument, WebDraftPersistence, merge_web_states, storage_key,
-        web_has_user_content,
+        DraftFormat, SavedDraftDocument, WebDraftPersistence, merge_web_states,
+        merge_web_states_for_save, storage_key, web_has_user_content,
     },
     types::ThreadKey,
 };
@@ -183,17 +183,29 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         })
     }
 
-    fn retain_open_sessions(&self, hydrated: &mut Value, live: &Value) {
+    fn retain_route_sessions(&self, hydrated: &mut Value, live: &Value) {
         let mut routes = self.open_routes.borrow_mut();
         routes.retain(|_, lifetime| lifetime.strong_count() > 0);
-        for id in routes.keys() {
-            let session = &live["draftThreadsByThreadKey"][id];
-            if session.is_object()
+        let baseline_live = self.baseline_live.borrow();
+        let baseline = self.baseline.borrow();
+        for (id, session) in live["draftThreadsByThreadKey"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            // Once a route's session is kept in memory, navigation can return to it
+            // for the rest of this window's lifetime.
+            let retained = baseline_live["draftThreadsByThreadKey"].get(id).is_some()
+                && baseline.state()["draftThreadsByThreadKey"]
+                    .get(id)
+                    .is_none();
+            if (routes.contains_key(id) || retained)
+                && session.is_object()
                 && session["promotedTo"].is_null()
                 && hydrated["draftThreadsByThreadKey"].get(id).is_none()
                 && hydrated["promotedDraftRedirects"].get(id).is_none()
             {
-                // Keep the mounted route's metadata. An omitted or cleared draft
+                // Keep the route's metadata. An omitted or cleared draft
                 // must never bring back its old prompt.
                 hydrated["draftThreadsByThreadKey"][id] = session.clone();
                 if let Some(draft) = live["draftsByThreadKey"].get(id)
@@ -688,7 +700,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                     .get(key)
                     .is_none()
             });
-            self.retain_open_sessions(&mut hydrated, &self.document.borrow());
+            self.retain_route_sessions(&mut hydrated, &self.document.borrow());
             retain_picked_file_bytes(&mut hydrated, &self.document.borrow());
             let merged = merge_web_states(
                 &hydrated,
@@ -766,7 +778,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         let projected = web_drafts::partialize_state(&captured, &durable_sessions);
         let projected_baseline =
             web_drafts::partialize_state(&self.baseline_live.borrow(), &durable_sessions);
-        let local = baseline.replace_current_web_state(merge_web_states(
+        let local = baseline.replace_current_web_state(merge_web_states_for_save(
             baseline.state(),
             &projected,
             &projected_baseline,
@@ -803,7 +815,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 && (captured["draftThreadsByThreadKey"].get(key).is_none()
                     || stored.state()["draftThreadsByThreadKey"].get(key).is_some())
         });
-        self.retain_open_sessions(&mut hydrated, &captured);
+        self.retain_route_sessions(&mut hydrated, &captured);
         retain_picked_file_bytes(&mut hydrated, &captured);
         let merged = merge_web_states(&hydrated, &current, &captured)?;
         self.dirty.set(current != captured);
@@ -864,14 +876,14 @@ mod editor_target_tests {
         drop(service.hold_draft_route(id));
         let mut live = empty().state().clone();
         let mut hydrated = live.clone();
-        service.retain_open_sessions(&mut hydrated, &live);
+        service.retain_route_sessions(&mut hydrated, &live);
         assert!(hydrated["draftThreadsByThreadKey"].get(id).is_none());
 
         live["draftThreadsByThreadKey"][id] =
             json!({"environmentId":"env","threadId":"reserved","projectId":"project"});
         live["draftsByThreadKey"][id] = json!({"runtimeMode":"full-access"});
         hydrated["draftsByThreadKey"][id] = json!({"prompt":"Newer remote draft"});
-        service.retain_open_sessions(&mut hydrated, &live);
+        service.retain_route_sessions(&mut hydrated, &live);
         assert_eq!(
             hydrated["draftsByThreadKey"][id]["prompt"],
             "Newer remote draft"
@@ -884,7 +896,7 @@ mod editor_target_tests {
         let mut hydrated = empty().state().clone();
         live["draftThreadsByThreadKey"][id]["promotedTo"] =
             json!({"environmentId":"env","threadId":"promoting"});
-        service.retain_open_sessions(&mut hydrated, &live);
+        service.retain_route_sessions(&mut hydrated, &live);
         assert!(hydrated["draftThreadsByThreadKey"].get(id).is_none());
     }
 

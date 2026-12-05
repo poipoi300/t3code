@@ -4076,6 +4076,172 @@ fn saved_window_session(h: &Harness, id: &str) -> Option<serde_json::Value> {
 }
 
 #[test]
+fn new_thread_stash_keeps_text_reachable_when_a_second_window_saves_before_reload() {
+    use t3_client::navigation::new_thread::{NewThreadView, Target};
+
+    let mut h = Harness::new("env");
+    let id = "unmapped-draft";
+    let first = stash_runtime(&h);
+    let first_navigation = first.new_threads();
+    let stash = first_navigation.prompt_stash(id);
+    h.settle();
+    let first_drafts = first.composer_drafts();
+    seed_new_thread_stash_draft(&first_drafts, id, "Shared draft");
+    flush_window_drafts(&mut h, &first_drafts);
+    let second = stash_runtime(&h);
+    let second_navigation = second.new_threads();
+    h.settle();
+    let second_drafts = second.composer_drafts();
+    let mut first_route = first_navigation.watch(Target::Draft(id.into()));
+    let mut second_route = second_navigation.watch(Target::Draft(id.into()));
+    let (_first_route, _second_route) = h.run(async move {
+        for route in [&mut first_route, &mut second_route] {
+            assert!(matches!(
+                route.next().await.unwrap().as_ref(),
+                NewThreadView::Draft(_)
+            ));
+        }
+        (first_route, second_route)
+    });
+
+    let release_stash = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    let release_followup = h.platform.fake.defer_transaction();
+    release_stash.send(()).unwrap();
+    h.settle();
+    assert!(saved_window_session(&h, id).is_some());
+    let reload = second_drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert!(second_drafts.view_key(id).prompt.is_empty());
+    release_followup.send(()).unwrap();
+    h.settle();
+    result.try_recv().unwrap().unwrap().unwrap();
+    assert!(saved_window_session(&h, id).is_none());
+
+    // Save using the baseline from between the two writes, before delivering the next event.
+    second_drafts
+        .set_prompt_key(id, "B typed".into(), 7)
+        .unwrap();
+    flush_window_drafts(&mut h, &second_drafts);
+    assert_eq!(saved_window_draft(&h, id).unwrap()["prompt"], "B typed");
+    assert!(
+        saved_window_session(&h, id).is_some(),
+        "the text needs its draft session"
+    );
+    let reload = second_drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    second_drafts
+        .set_prompt_key(id, "B typed more".into(), 12)
+        .unwrap();
+    flush_window_drafts(&mut h, &second_drafts);
+    let restarted = stash_runtime(&h);
+    h.settle();
+    assert_eq!(
+        restarted.new_threads().draft_key(id).unwrap().thread.0,
+        "reserved"
+    );
+    assert_eq!(
+        &*restarted.composer_drafts().view_key(id).prompt,
+        "B typed more"
+    );
+}
+
+#[test]
+fn editing_an_orphaned_draft_repairs_its_session_while_the_route_is_still_open() {
+    use t3_client::navigation::new_thread::Target;
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let id = "unmapped-draft";
+    let navigation = runtime.new_threads();
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "Original text");
+    flush_window_drafts(&mut h, &drafts);
+    let mut route = navigation.watch(Target::Draft(id.into()));
+    let (_, _route) = h.run(async move { (route.next().await.unwrap(), route) });
+
+    // An earlier client saved the composer row without its session.
+    let platform = h.platform.clone();
+    h.run(async move {
+        let key = storage_key(DraftFormat::Web);
+        let bytes = platform
+            .get(StorageArea::Ordinary, key.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let document = SavedDraftDocument::decode_web(&bytes).unwrap();
+        let mut state = document.state().clone();
+        state["draftThreadsByThreadKey"] = json!({});
+        let orphaned = document.replace_current_web_state(state).unwrap();
+        platform
+            .write(
+                StorageArea::Ordinary,
+                vec![StorageWrite {
+                    key,
+                    value: Some(orphaned.encode().unwrap()),
+                }],
+            )
+            .await
+            .unwrap();
+    });
+    let reload = drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert_eq!(&*drafts.view_key(id).prompt, "Original text");
+    assert!(navigation.draft_key(id).is_some());
+    drafts.set_prompt_key(id, "Edited text".into(), 11).unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    assert_eq!(saved_window_draft(&h, id).unwrap()["prompt"], "Edited text");
+    assert!(saved_window_session(&h, id).is_some());
+}
+
+#[test]
+fn new_thread_stash_keeps_an_empty_route_available_after_leaving_and_saving() {
+    use t3_client::navigation::new_thread::{NewThreadView, Target};
+
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let id = "unmapped-draft";
+    let navigation = runtime.new_threads();
+    let stash = navigation.prompt_stash(id);
+    h.settle();
+    let drafts = runtime.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "Stash this prompt");
+    flush_window_drafts(&mut h, &drafts);
+    let mut route = navigation.watch(Target::Draft(id.into()));
+    let route = h.run(async move {
+        assert!(matches!(
+            route.next().await.unwrap().as_ref(),
+            NewThreadView::Draft(_)
+        ));
+        route
+    });
+    h.run(stash.stash_current()).unwrap();
+    assert!(saved_window_session(&h, id).is_none());
+    drop(route);
+
+    seed_new_thread_stash_draft(&drafts, "never-mounted", "");
+    drafts.set_prompt(&key(), "Unrelated".into(), 9).unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    let reload = drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert!(navigation.draft_key("never-mounted").is_none());
+    let mut route = navigation.watch(Target::Draft(id.into()));
+    assert!(matches!(
+        h.run(async move { route.next().await.unwrap() }).as_ref(),
+        NewThreadView::Draft(_)
+    ));
+    assert!(drafts.view_key(id).prompt.is_empty());
+    assert!(saved_window_session(&h, id).is_none());
+    let restarted = stash_runtime(&h);
+    h.settle();
+    assert!(restarted.new_threads().draft_key(id).is_none());
+}
+
+#[test]
 fn a_mounted_draft_uses_remote_session_changes_and_promotion() {
     use t3_client::navigation::new_thread::Target;
     use t3_client::thread_views::composer::web_drafts;
