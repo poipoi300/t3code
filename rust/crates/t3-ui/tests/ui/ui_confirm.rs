@@ -217,7 +217,10 @@ fn coarse_pointer_focuses_the_popup_and_explicit_controls_still_answer() {
     app.press("role:button[Focus confirm]")
         .expect("request with focus opt-in");
     app.wait_for("Continue?").expect("modal");
-    app.press_key("enter").expect("popup receives Enter");
+    // A Tab round trip should return to the initially focused popup.
+    app.press_key("tab").expect("move from the popup to Cancel");
+    app.press_key("shift+tab").expect("return to the popup");
+    app.press_key("enter").expect("send Enter to the popup");
     assert!(app.screen().shows("answers []"));
     assert_eq!(app.screen().count("role:alertdialog[Continue?]"), Ok(1));
     app.press("role:button[Confirm]").expect("explicit confirm");

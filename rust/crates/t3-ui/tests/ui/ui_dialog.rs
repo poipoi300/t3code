@@ -829,7 +829,11 @@ fn coarse_pointer_focuses_the_popup_instead_of_activating_an_action() {
     })
     .expect("set pointer");
     app.press("role:button[Open action]").expect("open");
-    app.press_key("enter").expect("popup receives Enter");
+    app.wait_for("Retry import?").expect("popup");
+    // A Tab round trip should return to the initially focused popup.
+    app.press_key("tab").expect("move from the popup to Cancel");
+    app.press_key("shift+tab").expect("return to the popup");
+    app.press_key("enter").expect("send Enter to the popup");
     assert_eq!(app.screen().count("role:dialog[Retry import?]"), Ok(1));
     assert!(app.screen().shows("retries 0"));
 }
