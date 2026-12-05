@@ -261,7 +261,9 @@ mod tests {
         let f = fixture();
         let path = f.files.realpath(&f.root.join("session/flow.js")).unwrap();
         let recorded = f.files.lstat_identity(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        // Moved aside rather than removed: the recorded file stays allocated, so the filesystem
+        // cannot hand its inode number to the link (ext4 reuses a freed one at once).
+        std::fs::rename(&path, f.root.join("session/kept.js")).unwrap();
         file_link(&f.outside.join("flow.js"), &path);
         assert!(f.files.open(&path).is_err());
         // The path's own identity is the link's: neither the recorded file's nor the target's.
