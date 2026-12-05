@@ -1,5 +1,6 @@
 //! Database rollback across unusual names and link topologies: errors that must stop the
-//! rollback and names too long to have sidecars.
+//! rollback, names too long to have sidecars, and symbolic-link chains whose links belong to
+//! the user and must survive the restore.
 #![cfg(unix)]
 
 use async_trait::async_trait;
@@ -360,4 +361,188 @@ async fn other_sidecar_errors_still_fail_the_backup() {
     ));
     assert!(matches!(take_backup(&base, &db).await, Err(Error::Io)));
     assert!(!base.join("runtime/db-backup").join(ID).exists());
+}
+
+// ---- Link topologies ----
+
+/// `db.sqlite -> db.sqlite-wal -> real.sqlite`: SQLite follows every hop and keeps its `-wal`
+/// and `-shm` beside `real.sqlite`, so the intermediate link is the user's, not a stale
+/// sidecar. Removing it would leave `db.sqlite` dangling and the service on an empty database.
+/// The first link is written plainly, as an absolute path, and through `sub/..`.
+#[tokio::test]
+async fn a_two_hop_database_link_keeps_its_intermediate_link() {
+    for spelling in ["plain", "absolute", "parent"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = home(temp.path());
+        let userdata = base.join("userdata");
+        fs::create_dir(userdata.join("sub")).unwrap();
+        let real = userdata.join("real.sqlite");
+        let hop = userdata.join("db.sqlite-wal");
+        let link = userdata.join("db.sqlite");
+        let first = match spelling {
+            "plain" => "db.sqlite-wal".to_owned(),
+            "absolute" => hop.to_str().unwrap().to_owned(),
+            _ => "sub/../db.sqlite-wal".to_owned(),
+        };
+        symlink("real.sqlite", &hop).unwrap();
+        symlink(&first, &link).unwrap();
+        write_db(&real, OLD);
+        take_backup(&base, &link).await.unwrap();
+        write_db(&real, TRIAL);
+        fs::write(userdata.join("db.sqlite-shm"), b"STALE-LINK-SHM").unwrap();
+
+        restore(&base, &link).unwrap();
+        assert_db(&real, OLD);
+        assert_link(&hop, "real.sqlite");
+        assert_link(&link, &first);
+        assert_eq!(read(&link), "MAIN-OLD", "{spelling}");
+        assert_absent(&userdata.join("db.sqlite-shm"));
+    }
+}
+
+/// The link reaches the database through a directory named like the link's sidecar
+/// (`db.sqlite -> db.sqlite-wal/real.sqlite`). That directory, or the directory link in its
+/// place, is part of the path to the database, never a stale sidecar.
+#[tokio::test]
+async fn a_database_link_through_a_directory_named_like_its_sidecar_keeps_it() {
+    for directory_is_link in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = home(temp.path());
+        let userdata = base.join("userdata");
+        let via = userdata.join("db.sqlite-wal");
+        let real_dir = if directory_is_link {
+            let real_dir = userdata.join("store");
+            fs::create_dir(&real_dir).unwrap();
+            symlink("store", &via).unwrap();
+            real_dir
+        } else {
+            fs::create_dir(&via).unwrap();
+            via.clone()
+        };
+        let real = real_dir.join("real.sqlite");
+        let link = userdata.join("db.sqlite");
+        symlink("db.sqlite-wal/real.sqlite", &link).unwrap();
+        write_db(&real, OLD);
+        take_backup(&base, &link).await.unwrap();
+        write_db(&real, TRIAL);
+
+        let restored = restore(&base, &link);
+        assert!(
+            restored.is_ok(),
+            "directory link {directory_is_link}: {restored:?}"
+        );
+        assert_db(&real, OLD);
+        if directory_is_link {
+            assert_link(&via, "store");
+        }
+        assert_eq!(read(&link), "MAIN-OLD");
+    }
+}
+
+/// `db.sqlite -> real.sqlite-wal -> real.sqlite`: a hop of the chain carries the name of the
+/// target's own `-wal`. Replacing it with the backed-up `-wal` would cut the user's link, so the
+/// restore leaves it alone and still restores the database.
+#[tokio::test]
+async fn a_link_hop_named_like_the_target_sidecar_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = home(temp.path());
+    let userdata = base.join("userdata");
+    let real = userdata.join("real.sqlite");
+    let hop = sidecar(&real, "-wal");
+    let link = userdata.join("db.sqlite");
+    fs::write(&real, OLD[0]).unwrap();
+    fs::write(sidecar(&real, "-shm"), OLD[2]).unwrap();
+    symlink("real.sqlite", &hop).unwrap();
+    symlink("real.sqlite-wal", &link).unwrap();
+    take_backup(&base, &link).await.unwrap();
+    fs::write(&real, TRIAL[0]).unwrap();
+    fs::write(sidecar(&real, "-shm"), TRIAL[2]).unwrap();
+
+    restore(&base, &link).unwrap();
+    assert_link(&hop, "real.sqlite");
+    assert_link(&link, "real.sqlite-wal");
+    assert_eq!(read(&real), "MAIN-OLD");
+    assert_eq!(read(&sidecar(&real, "-shm")), "SHM-OLD");
+}
+
+/// A link loop has no database to restore into. The rollback fails without removing anything
+/// and keeps its marker and backup; once the link is fixed, it completes.
+#[tokio::test]
+async fn a_database_link_loop_fails_the_restore_without_removing_anything() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = home(temp.path());
+    let userdata = base.join("userdata");
+    let real = userdata.join("real.sqlite");
+    let link = userdata.join("db.sqlite");
+    let wal_link = sidecar(&link, "-wal");
+    symlink("real.sqlite", &link).unwrap();
+    write_db(&real, OLD);
+    take_backup(&base, &link).await.unwrap();
+    write_db(&real, TRIAL);
+    fs::remove_file(&link).unwrap();
+    symlink("db.sqlite-wal", &link).unwrap();
+    symlink("db.sqlite", &wal_link).unwrap();
+
+    assert!(matches!(restore(&base, &link), Err(Error::Refused(_))));
+    assert_link(&link, "db.sqlite-wal");
+    assert_link(&wal_link, "db.sqlite");
+    assert_db(&real, TRIAL);
+    assert!(has_restore_marker(&base, ID).unwrap());
+
+    fs::remove_file(&link).unwrap();
+    symlink("real.sqlite", &link).unwrap();
+    restore(&base, &link).unwrap();
+    assert_db(&real, OLD);
+    assert_absent(&wal_link);
+}
+
+/// A database path that now leads to a directory cannot take the backup. The restore fails,
+/// the directory and its contents stay, and no staging file is left beside it.
+#[tokio::test]
+async fn a_database_link_to_a_directory_fails_the_restore_without_touching_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = home(temp.path());
+    let userdata = base.join("userdata");
+    let real = userdata.join("real.sqlite");
+    let link = userdata.join("db.sqlite");
+    symlink("real.sqlite", &link).unwrap();
+    write_db(&real, OLD);
+    take_backup(&base, &link).await.unwrap();
+    let dir = userdata.join("folder");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("keep"), b"FOLDER-CONTENT").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink("folder", &link).unwrap();
+
+    assert!(restore(&base, &link).is_err());
+    assert_eq!(read(&dir.join("keep")), "FOLDER-CONTENT");
+    assert_link(&link, "folder");
+    assert!(has_restore_marker(&base, ID).unwrap());
+    assert_eq!(staging_leftovers(&userdata), Vec::<String>::new());
+}
+
+/// Stale sidecars that are links into another database's files are unlinked; the other
+/// database's files are never followed or touched.
+#[tokio::test]
+async fn sidecar_links_into_another_database_only_lose_the_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = home(temp.path());
+    let userdata = base.join("userdata");
+    let target = userdata.join("target.sqlite");
+    let other = userdata.join("other.sqlite");
+    let link = userdata.join("db.sqlite");
+    symlink("target.sqlite", &link).unwrap();
+    fs::write(&target, OLD[0]).unwrap();
+    write_db(&other, [b"OTHER-MAIN", b"OTHER-WAL", b"OTHER-SHM"]);
+    take_backup(&base, &link).await.unwrap();
+    assert_eq!(backup_files(&base), ["database"]);
+    fs::write(&target, TRIAL[0]).unwrap();
+    symlink("other.sqlite-wal", sidecar(&link, "-wal")).unwrap();
+    symlink("other.sqlite-shm", sidecar(&target, "-shm")).unwrap();
+
+    restore(&base, &link).unwrap();
+    assert_eq!(read(&target), "MAIN-OLD");
+    assert_absent(&sidecar(&link, "-wal"));
+    assert_absent(&sidecar(&target, "-shm"));
+    assert_db(&other, [b"OTHER-MAIN", b"OTHER-WAL", b"OTHER-SHM"]);
 }

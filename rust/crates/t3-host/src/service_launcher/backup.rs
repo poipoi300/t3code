@@ -19,6 +19,8 @@ const DISCARDING_SUFFIX: &str = ".discarding";
 /// What the TypeScript launcher (and earlier Rust builds) called a backup being built.
 const LEGACY_STAGING_SUFFIX: &str = ".staging";
 const DB_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
+/// How many symbolic links SQLite's unix VFS follows while resolving a database path.
+const SQLITE_MAX_SYMLINKS: usize = 200;
 
 fn append_path_suffix(base: &Path, suffix: &str) -> PathBuf {
     if suffix.is_empty() {
@@ -223,6 +225,58 @@ pub fn resolve_database_target_path(db_path: &Path) -> Result<PathBuf> {
     Err(Error::Refused(
         "too many symbolic links resolving database path",
     ))
+}
+
+/// Every directory entry looked up while resolving `db_path` the way SQLite's unix VFS does
+/// (`unixFullPathname`): each component is appended to the directory resolved so far and, when
+/// it is a symbolic link, replaced by the link's contents. The database link, every hop after
+/// it and every directory passed through are how `db_path` reaches the database; SQLite keeps
+/// its `-wal` and `-shm` beside the final target only. So none of these entries is ever a stale
+/// sidecar, whatever its name, and the rollback must not remove or replace one.
+fn database_path_entries(db_path: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    walk_database_path(db_path, &mut resolved, &mut entries, &mut links)?;
+    Ok(entries)
+}
+
+fn walk_database_path(
+    path: &Path,
+    resolved: &mut PathBuf,
+    entries: &mut Vec<PathBuf>,
+    links: &mut usize,
+) -> Result<()> {
+    for component in path.components() {
+        match component {
+            // Pushing a root replaces what was resolved so far: an absolute link starts over.
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                let entry = resolved.join(name);
+                entries.push(entry.clone());
+                match fs::symlink_metadata(&entry) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *links += 1;
+                        if *links > SQLITE_MAX_SYMLINKS {
+                            return Err(Error::Refused(
+                                "too many symbolic links resolving database path",
+                            ));
+                        }
+                        let target = fs::read_link(&entry).map_err(|_| Error::Io)?;
+                        walk_database_path(&target, resolved, entries, links)?;
+                    }
+                    Ok(_) => *resolved = entry,
+                    Err(error) if error.kind() == ErrorKind::NotFound => *resolved = entry,
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn is_valid_backup_id(id: &str) -> bool {
@@ -529,6 +583,7 @@ pub fn restore_database_backup_with_uids(
     sync_directory(&backup)?;
 
     let resolved_db = resolve_database_target_path(db_path)?;
+    let path_entries = database_path_entries(db_path)?;
     // `db_path` with only its directories resolved. It differs from `resolved_db` exactly when
     // the database file itself is a symbolic link; a symlinked parent directory (a home reached
     // through a link) names the same files and must not be mistaken for one.
@@ -558,6 +613,11 @@ pub fn restore_database_backup_with_uids(
     for suffix in DB_SUFFIXES {
         let src = backup.join(format!("database{suffix}"));
         let dst = append_path_suffix(&resolved_db, suffix);
+        if !suffix.is_empty() && path_entries.contains(&dst) {
+            // A link or directory on the way to the database that carries its sidecar's name
+            // (`db.sqlite -> real.sqlite-wal -> real.sqlite`) is the user's, not a sidecar.
+            continue;
+        }
         if !src.try_exists().map_err(|_| Error::Io)? {
             if !suffix.is_empty() {
                 absent_dsts.push(dst);
@@ -664,16 +724,13 @@ pub fn restore_database_backup_with_uids(
         remove_stale_sidecar(dst)?;
     }
     if db_is_link {
-        // The files this restore owns: the database the link points at and its sidecars. A link
-        // named after one of them (`db.sqlite -> db.sqlite-wal`) shares that name with its own
-        // stale sidecar, which must never be cleared.
-        let restored: Vec<PathBuf> = DB_SUFFIXES
-            .iter()
-            .map(|suffix| append_path_suffix(&resolved_db, suffix))
-            .collect();
+        // A name beside the link that is on its way to the database (the database itself in
+        // `db.sqlite -> db.sqlite-wal`, the middle hop of `db.sqlite -> db.sqlite-wal ->
+        // real.sqlite`, the directory of `db.sqlite -> db.sqlite-wal/real.sqlite`) shares its
+        // name with a stale sidecar of the link, but is the user's and must never be cleared.
         for suffix in ["-wal", "-shm"] {
             let link_sidecar = append_path_suffix(&link_db, suffix);
-            if !restored.contains(&link_sidecar) {
+            if !path_entries.contains(&link_sidecar) {
                 remove_stale_sidecar(&link_sidecar)?;
             }
         }
@@ -707,5 +764,58 @@ mod backup_directory_tests {
             assert!(symlink.is_dir(), "the link resolves to a directory");
             assert!(!is_backup_directory(&symlink));
         }
+    }
+
+    /// The entries SQLite's path resolution looks up: each link is replaced by its contents,
+    /// relative to the directory resolved so far, an absolute link starts over from the root,
+    /// `..` steps out of the resolved directory, a missing name ends the walk where it is, and a
+    /// loop is refused.
+    #[cfg(unix)]
+    #[test]
+    fn database_path_entries_follow_links_like_sqlite() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("link fixture");
+        let root = dunce::canonicalize(temp.path()).expect("canonical fixture root");
+        fs::create_dir(root.join("store")).expect("store fixture");
+        fs::create_dir(root.join("sub")).expect("sub fixture");
+        symlink("store", root.join("dir")).expect("directory link fixture");
+        symlink(root.join("dir/real.sqlite"), root.join("hop")).expect("absolute hop fixture");
+        symlink("sub/../hop", root.join("db.sqlite")).expect("database link fixture");
+        symlink("missing.sqlite", root.join("dangling.sqlite")).expect("dangling link fixture");
+
+        let entries = database_path_entries(&root.join("db.sqlite")).expect("entries");
+        let tail: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry.strip_prefix(&root).ok())
+            .filter(|tail| !tail.as_os_str().is_empty())
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                Path::new("db.sqlite"),
+                Path::new("sub"),
+                Path::new("hop"),
+                Path::new("dir"),
+                Path::new("store"),
+                Path::new("store/real.sqlite"),
+            ]
+        );
+
+        let dangling = database_path_entries(&root.join("dangling.sqlite")).expect("entries");
+        assert_eq!(dangling.last(), Some(&root.join("missing.sqlite")));
+
+        // Any lookup error but "not found" is an error, here a name under a regular file.
+        fs::write(root.join("plain"), b"").expect("regular file fixture");
+        assert!(matches!(
+            database_path_entries(&root.join("plain/db.sqlite")),
+            Err(Error::Io)
+        ));
+
+        symlink("loop-b", root.join("loop-a")).expect("loop fixture");
+        symlink("loop-a", root.join("loop-b")).expect("loop fixture");
+        assert!(matches!(
+            database_path_entries(&root.join("loop-a")),
+            Err(Error::Refused(_))
+        ));
     }
 }
