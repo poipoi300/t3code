@@ -542,6 +542,7 @@ enum RunScenario {
     Unreachable,
     /// Two update controls (the sidebar's and a second mount) share one run.
     TwoControls,
+    WithDesktop,
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -584,6 +585,7 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
         RunScenario::Cancel,
         RunScenario::Unreachable,
         RunScenario::TwoControls,
+        RunScenario::WithDesktop,
     ][props.scenario];
     let spawn_client = spawner();
     let alpha = FakeEnvironment::new("alpha", spawn_client.clone());
@@ -638,11 +640,20 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
     );
     let _ = hold_gamma;
     let desktop_calls = Rc::new(RefCell::new(Vec::<String>::new()));
-    if cancel {
-        let state = signal(Some(desktop_state(
+    if cancel || scenario == RunScenario::WithDesktop {
+        let version = if cancel { "1.2.0" } else { "1.1.0" };
+        let downloaded = desktop_state(
             "downloaded",
-            json!({"availableVersion":"1.2.0","downloadedVersion":"1.2.0"}),
-        )));
+            json!({"availableVersion":version,"downloadedVersion":version}),
+        );
+        let state = signal(Some(downloaded.clone()));
+        on_key("ctrl+shift+u", move |_| {
+            state.set(Some(desktop_state(
+                "available",
+                json!({"availableVersion":version}),
+            )));
+        });
+        on_key("ctrl+shift+y", move |_| state.set(Some(downloaded.clone())));
         provide_context(DesktopUpdateHandle {
             state,
             actions: Rc::new(FakeDesktop {
@@ -752,6 +763,12 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
             .unbounded_send(Ok(complete("1.1.0")))
             .expect("beta accepted");
     });
+    on_key("ctrl+shift+b", move |_| {
+        let stream = alpha_streams.with(|streams| streams[0].clone());
+        stream
+            .unbounded_send(Ok(json!({"type":"progress","stage":"installing"})))
+            .expect("alpha installing");
+    });
     let restart = |server: &FakeEnvironment, id: &'static str| {
         let server = server.clone();
         move |_: &_| {
@@ -769,8 +786,7 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
     on_key("ctrl+shift+t", restart(&beta, "beta"));
     let advance = clock.clone();
     on_key("ctrl+shift+a", move |_| advance.advance(60_000));
-    let stages = signal(String::new());
-    for (name, id) in [("alpha", "alpha"), ("beta", "beta")] {
+    let [alpha_stage, beta_stage] = ["alpha", "beta"].map(|id| {
         use t3_client::services::updates::{ServerUpdateStage, ServerUpdateState};
         let state = client
             .server_updates()
@@ -784,21 +800,20 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
                         stage: ServerUpdateStage::Resuming,
                         ..
                     }) => "resuming",
+                    Some(ServerUpdateState::Running {
+                        stage: ServerUpdateStage::Installing,
+                        ..
+                    }) => "installing",
                     Some(ServerUpdateState::Running { .. }) => "downloading",
                     Some(ServerUpdateState::Failed { .. }) => "failed",
                     Some(ServerUpdateState::Succeeded { .. }) => "succeeded",
                     _ => "idle",
                 };
-                current.set(format!("{name} {label}"));
+                current.set(format!("{id} {label}"));
             }
         });
-        effect(move || {
-            let line = current.get();
-            if !line.is_empty() {
-                stages.set(line);
-            }
-        });
-    }
+        current
+    });
     let mut changes = client.changes();
     let connection = client.clone();
     spawn(async move {
@@ -826,7 +841,8 @@ fn RunFixture(props: RunProps) -> impl IntoElement {
             ))
             .child(second)
             .child(text(move || seen.get()))
-            .child(text(move || stages.get())),
+            .child(text(move || alpha_stage.get()))
+            .child(text(move || beta_stage.get())),
         Position::TopRight,
     )
 }
@@ -839,14 +855,16 @@ fn run_app(scenario: RunScenario) -> Headless {
             scenario: scenario as usize,
         }))
     };
+    if scenario == RunScenario::WithDesktop {
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    }
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     config.environment.os = nsh_core::platform::Os::Linux;
     Headless::start(config).expect("headless update everything")
 }
 
 fn review(app: &mut Headless, title: &str) {
-    app.wait_for("label:Update 2 servers and 1 provider")
-        .or_else(|_| app.wait_for(&format!("label:{title}")))
+    app.wait_for(&format!("label:{title}"))
         .expect("everything offered");
     app.press("id:sidebar-update-button").expect("review");
     app.wait_for("role:alertdialog").expect("confirmation");
@@ -969,6 +987,83 @@ fn a_failed_server_leaves_the_others_and_offers_retry() {
     app.press_key("ctrl+shift+i").expect("inspect");
     app.wait_for("alpha 2 beta 1 desktop ")
         .expect("only alpha retried");
+}
+
+#[test]
+fn the_countdown_waits_for_every_server_handoff_before_the_servers_reconnect() {
+    let mut app = run_app(RunScenario::WithDesktop);
+    review(&mut app, "Update this app, 2 servers, and 1 provider");
+    confirm_and_order_providers_first(&mut app);
+    app.press_key("ctrl+shift+b").expect("alpha installing");
+    app.wait_for("alpha installing")
+        .expect("alpha has not handed off");
+    app.wait_for("beta downloading")
+        .expect("beta has not handed off");
+    let countdown = "id:sidebar-update-capsule >> role:button[/^Restart in [0-9]+s$/]";
+    assert_eq!(app.screen().count(countdown), Ok(0));
+
+    app.press_key("ctrl+shift+c").expect("alpha accepted");
+    app.wait_for("alpha resuming").expect("alpha handed off");
+    assert_eq!(
+        app.screen().count(countdown),
+        Ok(0),
+        "beta has not handed off"
+    );
+
+    app.press_key("ctrl+shift+e").expect("beta accepted");
+    app.wait_for("beta resuming").expect("beta handed off");
+    app.wait_for("Restart in 5s")
+        .expect("countdown starts before either server reconnects");
+    app.press("id:sidebar-update-capsule >> role:button[Later]")
+        .expect("postpone");
+
+    app.press_key("ctrl+shift+r").expect("alpha restarts");
+    app.wait_for("alpha succeeded")
+        .expect("still tracking alpha");
+    app.press_key("ctrl+shift+t").expect("beta restarts");
+    app.wait_for("Updated 2 servers and 1 provider")
+        .expect("still reporting both results");
+}
+
+#[test]
+fn later_keeps_restart_to_update_in_the_capsule_when_a_server_failed() {
+    let mut app = run_app(RunScenario::WithDesktop);
+    review(&mut app, "Update this app, 2 servers, and 1 provider");
+    confirm_and_order_providers_first(&mut app);
+    app.press_key("ctrl+shift+f").expect("alpha fails");
+    app.wait_for("alpha failed")
+        .expect("a finished failure counts as handed off");
+    app.press("id:sidebar-update-capsule >> role:button >> nth=0")
+        .expect("open update progress during the run");
+    let restart = "role:button[Restart to update]";
+    assert_eq!(app.screen().count(restart), Ok(0));
+    assert!(app.screen().shows("restarts after the servers"));
+    app.press_key("Escape").expect("close update progress");
+    app.wait_for_gone("role:dialog", std::time::Duration::from_secs(2))
+        .expect("update progress closed");
+    app.press_key("ctrl+shift+e").expect("beta accepted");
+    app.wait_for("beta resuming").expect("beta handed off");
+    app.press_key("ctrl+shift+t").expect("beta restarts");
+    app.wait_for("Restart in 5s")
+        .expect("countdown even with one failed server");
+    app.press("id:sidebar-update-capsule >> role:button[Later]")
+        .expect("postpone");
+    app.wait_for("Alpha failed")
+        .expect("failure keeps the capsule open");
+    app.press("role:button[Alpha failed]")
+        .expect("open update progress");
+    app.wait_for(restart)
+        .expect("the postponed install is offered");
+    assert!(app.screen().shows("This app"));
+    app.press_key("ctrl+shift+u")
+        .expect("updater no longer has a download");
+    assert_eq!(app.screen().count(restart), Ok(0));
+    app.press_key("ctrl+shift+y")
+        .expect("updater offers the download again");
+    app.press(restart).expect("restart by hand");
+    app.press_key("ctrl+shift+d").expect("inspect the updater");
+    app.wait_for("desktop calls: install 1.1.0")
+        .expect("one install of the offered version");
 }
 
 #[test]

@@ -4,20 +4,22 @@
 //!
 //! One press updates every machine that can update: provider installs first (this app's
 //! download runs beside them), then every remote server and desktop app at once, and this app
-//! last, after a five-second countdown the user can postpone. A machine that fails does not stop
-//! the others; the capsule then names it and offers Retry for servers. The planning, statuses
-//! and report are `t3_client::view_logic::shell::update_everything`.
+//! last. The five-second countdown starts once every server has handed off or finished. The
+//! user can postpone the restart. The capsule names failed machines and offers Retry for servers.
+//! The planning, statuses and report are `t3_client::view_logic::shell::update_everything`.
 //!
 //! Not ported: the running-thread counts in the dialog, the saved result that reports a run
 //! after this app restarts, and the track switch (About switches tracks one server at a time).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::channel::oneshot;
+use futures::future::{join_all, select};
+use futures::{FutureExt, StreamExt};
 use nsh_core::prelude::*;
 use t3_client::{
     ClientError,
@@ -25,8 +27,9 @@ use t3_client::{
     connection::{ConnectionMode, Phase},
     platform::Platform,
     services::{
+        resources::Resource,
         updates::{
-            ServerUpdateState,
+            ServerUpdateStage, ServerUpdateState,
             providers::{Candidate, candidates, check, update},
         },
         usage::overview::driver_label,
@@ -313,6 +316,24 @@ async fn update_server<P: Platform + Clone + 'static>(
     }
 }
 
+/// `waitForServerUpdateHandoff`: a server can be ready to restart before it has reconnected.
+async fn wait_for_server_update_handoff(state: Resource<ServerUpdateState>) {
+    let mut changes = state.observe(0);
+    while changes.next().await.is_some() {
+        if matches!(
+            state.snapshot().value.as_deref(),
+            Some(ServerUpdateState::Running {
+                stage: ServerUpdateStage::Resuming,
+                ..
+            })
+        ) {
+            return;
+        }
+    }
+    // If the resource closes, the update's own outcome still releases the wait.
+    std::future::pending().await
+}
+
 /// `downloadLocalUpdate`; `Ok(completed)`, with failures reported through `report`.
 async fn download_local(
     handle: &DesktopUpdateHandle,
@@ -479,7 +500,7 @@ async fn run_everything<P: Platform + Clone + 'static>(
     };
     let remote = async {
         // Provider installs finish before any server restarts.
-        let replies = futures::future::join_all(
+        let replies = join_all(
             plan.candidates
                 .iter()
                 .map(|candidate| update(&client, candidate)),
@@ -536,23 +557,35 @@ async fn run_everything<P: Platform + Clone + 'static>(
                 }
             }
         });
-        // Every server at once; one that fails does not stop the others.
-        let servers = futures::future::join_all(plan.servers.iter().map(|server| {
-            let client = client.clone();
-            let provider_failure = provider_failures.get(&server.environment).cloned();
-            async move {
-                let outcome = update_server(&client, server).await;
-                let (failure, updated) = outcome.settlement(provider_failure.clone(), false);
-                update_run(|run| {
-                    run.settle(
-                        &server.environment,
-                        failure,
-                        updated,
-                        Some(provider_failure),
-                    )
-                });
-                (server.label.clone(), outcome)
-            }
+        // Keep all server updates running while the desktop waits for handoffs.
+        let servers: Vec<_> = plan
+            .servers
+            .iter()
+            .cloned()
+            .map(|server| {
+                let client = client.clone();
+                let provider_failure = provider_failures.get(&server.environment).cloned();
+                let state = client.server_updates().state(server.environment.clone());
+                let run = watch(async move {
+                    let outcome = update_server(&client, &server).await;
+                    let (failure, updated) = outcome.settlement(provider_failure.clone(), false);
+                    update_run(|run| {
+                        run.settle(
+                            &server.environment,
+                            failure,
+                            updated,
+                            Some(provider_failure),
+                        )
+                    });
+                    (server.label, outcome)
+                })
+                .shared();
+                (state, run)
+            })
+            .collect();
+        join_all(servers.iter().map(|(state, run)| async move {
+            let handoff = pin!(wait_for_server_update_handoff(state.clone()));
+            let _ = select(run.clone(), handoff).await;
         }))
         .await;
         (provider_outcomes, servers)
@@ -569,15 +602,11 @@ async fn run_everything<P: Platform + Clone + 'static>(
             return;
         }
     }
-    run_slot().update(|slot| {
-        if let Some(run) = slot.0.as_mut() {
-            run.phase = RunPhase::Servers;
-            run.local_version = None;
-            if run.finished() {
-                slot.0 = None;
-            }
-        }
+    update_run(|run| {
+        run.phase = RunPhase::Servers;
+        run.local_version = None;
     });
+    let servers = join_all(servers.into_iter().map(|(_, run)| run)).await;
     let local_failures = local_failures.borrow().clone();
     show_report(
         &collect_report(None, &local_failures, &servers, &providers),
@@ -703,10 +732,16 @@ fn local_status_label(run: &Run, local: Option<LocalState>, now: u64) -> String 
 }
 
 #[derive(Clone, PartialEq)]
+enum CapsuleAppRow {
+    Status(String),
+    Restart(String),
+}
+
+#[derive(Clone, PartialEq)]
 struct CapsuleModel {
     run: Run,
     machines: Vec<(RunMachine, MachineStatus)>,
-    local: Option<LocalState>,
+    app: Option<CapsuleAppRow>,
     capsule: Capsule,
     now: u64,
 }
@@ -717,6 +752,7 @@ fn capsule<P: Platform + Clone + 'static>(
     model: Memo<Option<CapsuleModel>>,
     icon: Memo<(StatusIcon, Option<f64>)>,
     tasks: TaskOwner,
+    desktop: Option<DesktopUpdateHandle>,
 ) -> AnyElement {
     let open = signal(false);
     let retry_client = client.clone();
@@ -765,22 +801,47 @@ fn capsule<P: Platform + Clone + 'static>(
         )
     });
     let details = move || -> AnyElement {
-        let Some(model) = model.get_untracked() else {
+        let Some(current) = model.get_untracked() else {
             return view().into_element();
         };
-        let mut rows = view().app_class(tw("flex flex-col gap-1 text-xs"));
-        if model.run.local_version.is_some() {
-            rows = rows.child(
-                view()
-                    .app_class(tw("flex flex-row items-center justify-between gap-3"))
-                    .child(text(t("This app")))
-                    .child(
-                        text(local_status_label(&model.run, model.local, model.now))
-                            .app_class(tw("text-muted-foreground")),
-                    ),
-            );
-        }
-        for (machine, status) in &model.machines {
+        let desktop = desktop.clone();
+        let app = region(
+            move || model.with(|model| model.as_ref().and_then(|model| model.app.clone())),
+            move |app| {
+                let content = match app? {
+                    CapsuleAppRow::Status(status) => text(status)
+                        .app_class(tw("text-muted-foreground"))
+                        .into_element(),
+                    CapsuleAppRow::Restart(version) => {
+                        let handle = desktop.clone()?;
+                        button(
+                            ButtonContent::Label(t("Restart to update")),
+                            ButtonVariant::Outline,
+                            ButtonSize::Xs,
+                            || false,
+                            move || {
+                                let handle = handle.clone();
+                                let expected = Some(version.clone());
+                                tasks.spawn(async move {
+                                    install_local(&handle, &report_update_error, expected).await;
+                                });
+                            },
+                        )
+                        .into_element()
+                    }
+                };
+                Some(
+                    view()
+                        .app_class(tw("flex flex-row items-center justify-between gap-3"))
+                        .child(text(t("This app")))
+                        .child(content),
+                )
+            },
+        );
+        let mut rows = view()
+            .app_class(tw("flex flex-col gap-1 text-xs"))
+            .child(app);
+        for (machine, status) in &current.machines {
             let elapsed = if matches!(
                 status,
                 MachineStatus::Done | MachineStatus::Failed | MachineStatus::Waiting
@@ -789,7 +850,7 @@ fn capsule<P: Platform + Clone + 'static>(
             } else {
                 format!(
                     " {}",
-                    format_elapsed(model.now.saturating_sub(machine.started_at))
+                    format_elapsed(current.now.saturating_sub(machine.started_at))
                 )
             };
             rows = rows.child(
@@ -1435,10 +1496,17 @@ pub fn sidebar_update_control<P: Platform + Clone + 'static>(
             })
         });
         let capsule = describe_capsule(&run, &machines, local, now);
+        let app = if run.local_version.is_some() {
+            Some(CapsuleAppRow::Status(local_status_label(&run, local, now)))
+        } else if action.get() == DesktopUpdateButtonAction::Install {
+            local_version.get().map(CapsuleAppRow::Restart)
+        } else {
+            None
+        };
         Some(CapsuleModel {
             run,
             machines,
-            local,
+            app,
             capsule,
             now,
         })
@@ -1482,7 +1550,13 @@ pub fn sidebar_update_control<P: Platform + Clone + 'static>(
             Some(if running {
                 view()
                     .app_class(tw("ml-auto flex flex-1"))
-                    .child(capsule(capsule_runtime.clone(), model, icon_state, tasks))
+                    .child(capsule(
+                        capsule_runtime.clone(),
+                        model,
+                        icon_state,
+                        tasks,
+                        desktop.clone(),
+                    ))
                     .into_element()
             } else {
                 let press = press.clone();
