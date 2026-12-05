@@ -1821,11 +1821,13 @@ fn large_text_rows(
             .app_class(tw("w-14 shrink-0 select-none border-r border-border bg-background px-2 py-0.5 text-right text-muted-foreground tabular-nums"));
         let cells = dynamic(move || {
             let cells = row.get().unwrap_or_default();
+            // A record found later can widen the table: rows already drawn take its columns too.
+            let columns = if table { columns.get() } else { 1 };
             Some(untracked(|| {
                 if table {
                     view()
                         .app_class(tw("flex min-w-0"))
-                        .children((0..columns.get_untracked()).map(|column| {
+                        .children((0..columns).map(|column| {
                             text(cells.get(column).cloned().unwrap_or_default())
                                 .w(px(160.0))
                                 .app_class(tw(

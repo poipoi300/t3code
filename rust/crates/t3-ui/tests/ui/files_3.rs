@@ -1699,3 +1699,63 @@ fn breadcrumb_menus_retry_a_failed_folder_and_say_when_entries_are_hidden() {
     app.wait_for("text:pub fn util() {}")
         .expect("the file opens");
 }
+
+/// Lane 32 review R3 item 1: a record past the first range with more columns widens the table,
+/// and the rows already drawn take the new columns too, not only the header.
+#[test]
+fn rows_already_drawn_widen_when_a_later_record_adds_columns() {
+    let mut csv = b"c0,c1\n".to_vec();
+    for row in 0..30_000 {
+        csv.extend_from_slice(format!("r{row:06},v{row:06}{}\n", "x".repeat(32)).as_bytes());
+    }
+    csv.extend_from_slice(b"late,row,three,four,five\n");
+    let (release, hold) = futures::channel::oneshot::channel::<()>();
+    let mut app = start_large(
+        DESKTOP,
+        LargeInput {
+            path: "late.csv",
+            bytes: csv,
+            hold: Some(hold.shared()),
+            ..LargeInput::default()
+        },
+    );
+    app.wait_for("text:r000000")
+        .expect("the first rows, at two columns");
+    let cells = |app: &nsh_testing::Headless| {
+        let nodes = app.screen().layout_nodes();
+        let first = nodes
+            .iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|text| text.text.text == "r000000")
+            })
+            .expect("first cell");
+        nodes
+            .iter()
+            .filter(|node| node.parent == first.parent)
+            .count()
+    };
+    assert_eq!(cells(&app), 2);
+    drop(release);
+    app.wait_for("text:/^30,001 rows · 5 columns · /")
+        .expect("the late record widens the table");
+    app.wait_until("widened", std::time::Duration::from_secs(5), |screen| {
+        let nodes = screen.layout_nodes();
+        nodes
+            .iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|text| text.text.text == "r000000")
+            })
+            .is_some_and(|first| {
+                nodes
+                    .iter()
+                    .filter(|node| node.parent == first.parent)
+                    .count()
+                    == 5
+            })
+    })
+    .expect("the drawn first row has five cells");
+}
