@@ -1988,6 +1988,19 @@ fn scheduled_task_config_mutations_wait_for_the_serial_lane() {
     );
 }
 
+fn enter_clock_digits(app: &mut Headless, [first, second]: [&str; 2], after_first: &str) {
+    app.press_key(first).expect("enter first clock digit");
+    // The segmented field reformats the native input after a digit. Wait
+    // for that correction so the next key edits the current text.
+    app.wait_until(
+        "clock reformats the first digit",
+        nsh_testing::WAIT,
+        |screen| screen.input_text("label:Run time") == Ok(Some(after_first)),
+    )
+    .expect("the first clock digit is displayed");
+    app.press_key(second).expect("enter second clock digit");
+}
+
 #[test]
 fn once_rejects_invalid_dates_and_skipped_clock_times() {
     let mut app = edit_task(Case::Once);
@@ -1999,7 +2012,7 @@ fn once_rejects_invalid_dates_and_skipped_clock_times() {
         replace_text(&mut app, "label:Run on", date);
         if date == "2026-03-08" {
             app.press("text:01").expect("focus the clock hour");
-            app.press_keys(&["0", "2"]).expect("enter skipped hour");
+            enter_clock_digits(&mut app, ["0", "2"], "00:30");
         }
         app.press("role:button[Save task]").expect("validate time");
         app.wait_for(message).expect("show invalid date error");
@@ -2021,8 +2034,7 @@ fn once_calendar_and_clock_use_host_zone_and_keep_the_saved_fold() {
     app.press("label:Sunday, November 1, 2026, selected")
         .expect("pick the saved day");
     app.press("text:30").expect("focus the minute");
-    app.press_keys(&["3", "5"])
-        .expect("enter minutes inside the repeated hour");
+    enter_clock_digits(&mut app, ["3", "5"], "01:03");
     app.press("role:button[Save task]").expect("save time");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves.len(), 1);
