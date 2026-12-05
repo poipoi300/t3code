@@ -412,6 +412,48 @@ fn outside_press_dismisses_without_requiring_the_observer_to_close() {
 }
 
 #[test]
+fn clicking_outside_the_palette_hits_the_backdrop_and_dismisses() {
+    for size in [PHONE, DESKTOP] {
+        let mut app = fixture(size);
+        app.press("role:button[Open palette]").expect("open");
+        app.wait_for("Search projects").expect("popup");
+        app.click_at("id:command-dialog-backdrop", point(px(1.0), px(1.0)))
+            .expect("press outside the popup");
+        app.wait_for("text:outside presses: 1")
+            .expect("backdrop got the press");
+        assert_eq!(app.screen().count("role:dialog"), Ok(0));
+    }
+}
+
+#[test]
+fn clicking_inside_the_palette_hits_its_content_and_keeps_it_open() {
+    for size in [PHONE, DESKTOP] {
+        let mut app = fixture(size);
+        app.press("role:button[Open palette]").expect("open");
+        app.wait_for("Project B").expect("popup");
+        let backdrop = app
+            .screen()
+            .id("id:command-dialog-backdrop")
+            .expect("backdrop");
+        let row = app.screen().id("role:option[Project B]").expect("row");
+        let nodes = app.screen().layout_nodes();
+        let bounds = |id| {
+            nodes
+                .iter()
+                .find(|node| node.id == id)
+                .expect("laid out view")
+                .bounds
+        };
+        let at = bounds(row).center() - bounds(backdrop).origin;
+        app.click_at("id:command-dialog-backdrop", at)
+            .expect("press inside the popup");
+        app.wait_for("text:chosen: b").expect("row got the press");
+        assert_eq!(app.screen().count("role:dialog"), Ok(1));
+        assert!(app.screen().shows("outside presses: 0"));
+    }
+}
+
+#[test]
 fn exit_retains_an_inert_popup_and_interrupted_exit_keeps_the_same_mount() {
     let mut app = fixture(DESKTOP);
     app.press("role:button[Open palette]").expect("open");
