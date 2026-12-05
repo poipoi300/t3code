@@ -248,27 +248,54 @@ fn a_remote_desktop_app_update_needs_scope_capability_and_policy() {
 }
 
 /// A policy the organization sets after the confirmation dialog was reviewed still stops the
-/// update: the start checks it again, for a managed server and for a desktop app.
+/// update: the start checks it again. The session refuses "updates off" on its own; only the
+/// start's check knows a stable-only policy refuses a nightly target.
 #[test]
 fn a_policy_set_after_review_stops_the_update() {
-    for desktop_app in [true, false] {
+    let off =
+        json!({"organization":"Acme","lockedSettings":[],"limits":{"updates":{"mode":"off"}}});
+    let stable_only = json!({"organization":"Acme","lockedSettings":[],"limits":{"updates":{"mode":"auto","allowNightly":false}}});
+    let nightly = "1.1.0-nightly.20261201.1";
+    for (desktop_app, from, target, policy, refusal) in [
+        (
+            true,
+            "1.0.0",
+            "1.1.0",
+            &off,
+            "Acme manages T3 Code updates.",
+        ),
+        (
+            false,
+            "1.0.0",
+            "1.1.0",
+            &off,
+            "Acme manages T3 Code updates.",
+        ),
+        (
+            false,
+            "1.0.0-nightly.20261101.1",
+            nightly,
+            &stable_only,
+            "Acme manages T3 Code updates. Only stable releases can be installed.",
+        ),
+    ] {
         let mut h = desktop_host(MAINTAIN, |config| {
+            config["environment"]["serverVersion"] = json!(from);
             if !desktop_app {
                 config["environment"]["capabilities"]["serverSelfUpdate"] = json!("boot-service");
             }
         });
         let prepared = if desktop_app {
-            h.runtime.prepare_desktop_app_update(&id(), "1.1.0".into())
+            h.runtime.prepare_desktop_app_update(&id(), target.into())
         } else {
-            h.runtime.prepare_server_update(&id(), "1.1.0".into())
+            h.runtime.prepare_server_update(&id(), target.into())
         }
         .expect("allowed when reviewed");
         let snapshot = h.runtime.store().snapshot();
         let environment = &snapshot.environments[&id()];
         let mut config =
             serde_json::to_value(environment.config.as_deref().expect("config")).expect("config");
-        config["managedPolicy"] =
-            json!({"organization":"Acme","lockedSettings":[],"limits":{"updates":{"mode":"off"}}});
+        config["managedPolicy"] = policy.clone();
         assert!(h.runtime.store().set_config(
             &id(),
             environment.session,
@@ -276,8 +303,8 @@ fn a_policy_set_after_review_stops_the_update() {
         ));
         let result = settled(&mut h.pool, h.runtime.start_server_update(prepared));
         assert!(
-            matches!(&result, Err(ClientError::Rejected { message, .. }) if message == "Acme manages T3 Code updates."),
-            "desktop app {desktop_app}: {result:?}"
+            matches!(&result, Err(ClientError::Rejected { message, .. }) if message == refusal),
+            "{target} (desktop app {desktop_app}): {result:?}"
         );
         for method in [
             "server.updateServer",
@@ -286,7 +313,7 @@ fn a_policy_set_after_review_stops_the_update() {
         ] {
             assert!(
                 h.server.calls(method).is_empty(),
-                "desktop app {desktop_app}: {method} sent"
+                "{target} (desktop app {desktop_app}): {method} sent"
             );
         }
     }
