@@ -1050,3 +1050,15 @@ fn new_thread_stash_shortcut_parks_the_editor_and_restores_it_again() {
     app.wait_for(r#"Draft contents "Existing draft""#)
         .expect("keyboard restore fills the draft again");
 }
+
+#[test]
+fn new_thread_stash_shortcut_works_with_the_model_picker_open() {
+    let mut app = draft_stash_app();
+    app.wait_for(r#"Draft contents "Existing draft""#)
+        .expect("draft composer is loaded");
+    app.press("Choose model").expect("open the model picker");
+    app.settle();
+    app.press_key("mod+s").expect("press Mod+S");
+    app.wait_for("role:button[Stashed prompts: 2. Open stash.]")
+        .expect("stash shortcut works outside the editor");
+}
