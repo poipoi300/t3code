@@ -428,8 +428,8 @@ fn committed_videos_resolve_through_the_signed_asset_url() {
 }
 
 /// UserVideoAttachment wraps a committed video's player in MediaActions (TimelineUserMessageRow):
-/// a sent video names no host path or URL, so its menu offers saving it, which waits for the
-/// client to save assets and is shown disabled.
+/// a sent video names no host path or URL, so its menu offers only saving it, through its asset
+/// (`prv_media` covers the save itself).
 #[test]
 fn a_committed_video_has_the_media_menu() {
     // A context menu opens with a mouse: a desktop, not the default phone idiom.
@@ -444,16 +444,18 @@ fn a_committed_video_has_the_media_menu() {
     app.right_click("label:clip.mov")
         .expect("open the media menu");
     app.wait_for("role:menuitem[Save video]").expect("menu");
-    let save = app.press("role:menuitem[Save video]");
-    assert!(
-        save.as_ref().is_err_and(|error| error.contains("disabled")),
-        "{save:?}"
-    );
-    for absent in ["Copy URL", "Copy full path", "Open in file viewer"] {
+    for absent in [
+        "Copy URL",
+        "Copy full path",
+        "Open in file viewer",
+        "Copy image",
+    ] {
         assert_eq!(
             app.screen().count(&format!("role:menuitem[{absent}]")),
             Ok(0),
             "{absent}"
         );
     }
+    app.press("role:menuitem[Save video]")
+        .expect("a committed video can be saved");
 }

@@ -989,7 +989,7 @@ fn file_extension(name: &str) -> String {
         .map_or_else(|| t("File"), str::to_ascii_uppercase)
 }
 
-fn default_media_block(row: &UserRow, _context: &UserRowContext) -> impl IntoElement + use<> {
+fn default_media_block(row: &UserRow, context: &UserRowContext) -> impl IntoElement + use<> {
     let videos = row
         .videos
         .iter()
@@ -998,7 +998,14 @@ fn default_media_block(row: &UserRow, _context: &UserRowContext) -> impl IntoEle
                 return None;
             };
             // TimelineUserMessageRow gives a committed video's player MediaActions: a sent file
-            // names no host path or URL, so the menu holds only saving it.
+            // names no host path or URL, so the menu holds only saving it, read through its
+            // asset (`buildAttachmentVideoAsset`).
+            let asset = video_resources(std::slice::from_ref(attachment))
+                .pop()
+                .map(|resource| t3_client::preview::media_actions::MediaAsset {
+                    environment: context.environment.clone(),
+                    resource,
+                });
             let player = attachment.preview_url.as_ref().map(|src| {
                 let video = nsh_core::element::video(src.clone())
                     .app_class(tw("block aspect-[4/3] w-full"));
@@ -1009,7 +1016,7 @@ fn default_media_block(row: &UserRow, _context: &UserRowContext) -> impl IntoEle
                         src: Some(src.clone()),
                         reference: None,
                         can_open_file: false,
-                        asset: None,
+                        asset,
                     },
                     crate::screens::preview::media::MediaHost { can_read: true },
                     None,
