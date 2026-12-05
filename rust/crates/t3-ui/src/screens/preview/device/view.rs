@@ -229,7 +229,27 @@ pub(super) fn stream_view<P: Platform + Clone + 'static>(
                             ))
                         },
                     ),
-                ),
+                )
+                // The hub kept refusing input, so the mirror stopped asking: say so, in place of
+                // the reconnecting banner, and let the user try again.
+                .child(when(
+                    move || can_operate && mirror.watch_only.get() && mirror.streaming(),
+                    move || {
+                        view()
+                            .role(AccessibilityRole::Summary)
+                            .app_class(tw(
+                                "absolute bottom-2 flex items-center gap-2 rounded-md bg-background/85 px-2 py-1 text-xs text-muted-foreground",
+                            ))
+                            .child(text(t("Input refused. Showing the screen only.")))
+                            .child(button(
+                                ButtonContent::Label(t("Reconnect")),
+                                ButtonVariant::Outline,
+                                ButtonSize::Xs,
+                                || false,
+                                move || mirror.reconnect(),
+                            ))
+                    },
+                )),
         )
         .child(dynamic(move || {
             if mirror.streaming() {

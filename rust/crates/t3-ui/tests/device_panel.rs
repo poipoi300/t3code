@@ -61,6 +61,12 @@ enum Scenario {
     BadImage,
     InputDown,
     InputRefused,
+    /// Android input sockets the hub closes with 1008 as soon as they open.
+    InputClosedAtOnce,
+    /// iOS input sockets the helper admits and the hub then closes with 4401 at once.
+    InputClosedAtOnceIos,
+    /// Two sockets closed at once, one that lasts and is then refused, then more closed at once.
+    InputLastedThenRefused,
 }
 
 impl Scenario {
@@ -77,7 +83,19 @@ impl Scenario {
                 | Self::BadImage
                 | Self::InputDown
                 | Self::InputRefused
+                | Self::InputClosedAtOnce
+                | Self::InputClosedAtOnceIos
+                | Self::InputLastedThenRefused
         )
+    }
+
+    /// The input attempts after which the mirror should stop asking for tickets.
+    fn input_bound(self) -> usize {
+        match self {
+            // The lasting socket's refusal starts the count over: two before it, four from it.
+            Self::InputLastedThenRefused => 6,
+            _ => 4,
+        }
     }
 
     fn grants(self) -> &'static [&'static str] {
@@ -153,6 +171,9 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
         16 => Scenario::BadImage,
         17 => Scenario::InputDown,
         18 => Scenario::InputRefused,
+        19 => Scenario::InputClosedAtOnce,
+        20 => Scenario::InputClosedAtOnceIos,
+        21 => Scenario::InputLastedThenRefused,
         _ => panic!("unknown fixture"),
     };
     t3_ui::theme::install(&Default::default());
@@ -170,6 +191,8 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
     // InputRefused: the input attempts have reached their bound, and the screenshots by then.
     let bounded = signal(false);
     let shots_at_bound = stored(0_usize);
+    // The input-refusal scenarios: the tickets minted and input sockets tried so far.
+    let input_counts = signal(None::<(usize, usize)>);
     let key = stored(ThreadKey {
         environment: EnvironmentId("host".into()),
         thread: ThreadId("thread".into()),
@@ -363,6 +386,79 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                 }
             });
         }
+        Scenario::InputClosedAtOnce
+        | Scenario::InputClosedAtOnceIos
+        | Scenario::InputLastedThenRefused => {
+            // An operator's grant, but the hub lets each input socket open and closes it with a
+            // refusal straight away, while the screenshots keep coming.
+            let ios = scenario == Scenario::InputClosedAtOnceIos;
+            let mut opened = state(true, true, true);
+            if ios {
+                opened["sessions"].as_array_mut().expect("sessions").push(
+                    json!({"hostId":"mac","deviceId":"iphone","threadId":"thread",
+                        "platform":"ios","openedAt":NOW}),
+                );
+            }
+            host_server.stream_snapshot(STATE, vec![opened]);
+            let hub = host_server.hub();
+            for _ in 0..400 {
+                hub.push_still(HubReply::Body(png()));
+            }
+            let refused_at_once = || {
+                let socket = HubSocket::default();
+                if ios {
+                    // Admitted by the helper, then refused.
+                    socket.admit();
+                    socket.close(4401, "operate missing");
+                } else {
+                    socket.close(1008, "operate missing");
+                }
+                socket
+            };
+            let lasting = HubSocket::default();
+            if scenario == Scenario::InputLastedThenRefused {
+                hub.push_socket(refused_at_once());
+                hub.push_socket(refused_at_once());
+                hub.push_socket(lasting.clone());
+                for _ in 0..3 {
+                    hub.push_socket(refused_at_once());
+                }
+            } else {
+                for _ in 0..4 {
+                    hub.push_socket(refused_at_once());
+                }
+            }
+            let platform = host_server.platform().fake;
+            on_key("f7", move |_| platform.advance(300));
+            let counted = host_server.clone();
+            let bound = scenario.input_bound();
+            on_key("f6", move |_| {
+                let tickets = counted
+                    .http_calls("POST", "/api/auth/websocket-ticket/media")
+                    .len();
+                let sockets = counted.hub().socket_urls().len();
+                input_counts.set(Some((tickets, sockets)));
+                if sockets >= bound {
+                    bounded.set(true);
+                }
+            });
+            // f5: the lasting socket is refused; or, after the bound, the hub would accept input
+            // again (a socket that stays open), for the user's reconnect.
+            let scripted = hub.clone();
+            let accepting = socket.clone();
+            let refused_lasting = stored(scenario != Scenario::InputLastedThenRefused);
+            on_key("f5", move |_| {
+                if !refused_lasting.get() {
+                    let _ = refused_lasting.replace(true);
+                    lasting.close(1008, "ticket expired");
+                } else {
+                    if ios {
+                        accepting.admit();
+                    }
+                    scripted.push_socket(accepting.clone());
+                }
+            });
+        }
         Scenario::Tools => {
             host_server.stream_snapshot(STATE, vec![state(true, true, true)]);
             host_server.reply("device.detail", Ok(detail(false)));
@@ -538,6 +634,27 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     shots_at_bound.get()
                 );
             }
+            Scenario::InputClosedAtOnce
+            | Scenario::InputClosedAtOnceIos
+            | Scenario::InputLastedThenRefused => {
+                // The user reconnected once the mirror stopped asking: one more ticket, and an
+                // input socket under it that the hub kept open.
+                let bound = scenario.input_bound();
+                assert_eq!(host_server.hub().socket_urls().len(), bound + 1);
+                assert_eq!(
+                    host_server
+                        .http_calls("POST", "/api/auth/websocket-ticket/media")
+                        .len(),
+                    bound + 1
+                );
+                // The Home press went out on the accepted socket (iOS sends it as a key packet).
+                let sent = socket.sent_json();
+                if scenario == Scenario::InputClosedAtOnceIos {
+                    assert_eq!(socket.sent().len(), 1, "{sent:?}");
+                } else {
+                    assert_eq!(sent, [json!({"type":"home"})]);
+                }
+            }
             Scenario::BadImage => {
                 assert_eq!(host_server.hub().screenshot_requests(), 1);
                 assert!(socket.closed_by_client(), "the input socket should close");
@@ -630,14 +747,15 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
                     .accessibility_label("Mount device panel")
                     .on_press(move || {
                         if scenario.mounts_active_device() {
+                            let ios = scenario == Scenario::InputClosedAtOnceIos;
                             host.apply(
                                 &key.get(),
                                 Action::OpenDevice {
                                     target: DeviceTarget {
                                         host_id: "mac".into(),
-                                        device_id: "pixel".into(),
-                                        platform: "android".into(),
-                                        name: "Pixel".into(),
+                                        device_id: if ios { "iphone" } else { "pixel" }.into(),
+                                        platform: if ios { "ios" } else { "android" }.into(),
+                                        name: if ios { "iPhone" } else { "Pixel" }.into(),
                                     },
                                     automatic: false,
                                 },
@@ -650,6 +768,11 @@ fn Fixture(props: FixtureProps) -> impl IntoElement {
             }))
             .child(when(verified, || text("Verified device requests")))
             .child(when(bounded, || text("Input attempts reached the bound")))
+            .child(dynamic(move || {
+                input_counts
+                    .get()
+                    .map(|(tickets, sockets)| text(format!("Input counts t={tickets} s={sockets}")))
+            }))
             .child(when(
                 move || panel.with(|p| p.is_open),
                 move || {
@@ -1124,4 +1247,107 @@ fn a_refused_input_socket_stops_renewing_and_keeps_the_picture() {
     );
     assert!(!app.screen().shows("Device hub access was refused"));
     verify(&mut app);
+}
+
+/// Drives the fake clock until the input attempts reach the scenario's bound, then long enough
+/// for two more renewals (each waits a second of real time) if any were coming, and reads the
+/// tickets and sockets so far.
+fn run_to_input_bound(app: &mut Headless) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while !app.screen().shows("Input attempts reached the bound") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the input socket was not tried to the bound: {:?}",
+            app.screen().texts()
+        );
+        app.press_key("f7").expect("advance the hub clock");
+        app.press_key("f6").expect("count the attempts");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for _ in 0..25 {
+        app.press_key("f7").expect("advance the hub clock");
+        app.next_change(std::time::Duration::from_millis(100))
+            .expect("apply the step");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2_500));
+    app.press_key("f7").expect("advance the hub clock");
+    app.press_key("f6").expect("count the attempts");
+    app.settle();
+    app.screen()
+        .texts()
+        .into_iter()
+        .find(|text| text.starts_with("Input counts"))
+        .expect("the counts")
+        .to_owned()
+}
+
+/// Once watching only, the panel says why and offers a reconnect; the reconnect tries input
+/// again under a fresh ticket, and once the hub keeps the socket open the mirror operates.
+fn reconnect_from_watch_only(app: &mut Headless) {
+    assert_eq!(app.screen().matches("id:device-image"), Ok(true));
+    app.wait_for("Input refused. Showing the screen only.")
+        .expect("the watch-only notice");
+    let texts = app.screen().texts();
+    assert!(
+        !texts.iter().any(|text| text.contains("reconnecting")),
+        "a banner promised a reconnect: {texts:?}"
+    );
+    app.press_key("f5").expect("the hub accepts input again");
+    app.press("role:button[Reconnect]")
+        .expect("the notice's reconnect");
+    press_when_enabled(app, "role:button[Home]");
+    assert_eq!(
+        app.screen()
+            .matches("Input refused. Showing the screen only."),
+        Ok(false)
+    );
+    verify(app);
+}
+
+/// A hub that refuses input by closing each socket as soon as it opens (Android with 1008, iOS
+/// after admission with 4401) is held to the same bound as one that refuses the upgrade: the
+/// moment the socket was open does not restart the count.
+#[test]
+fn an_input_socket_closed_as_soon_as_it_opens_stops_renewing_at_the_bound() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    for scenario in [Scenario::InputClosedAtOnce, Scenario::InputClosedAtOnceIos] {
+        let mut app = app(scenario);
+        app.wait_for("id:device-image").expect("first frame");
+        assert_eq!(run_to_input_bound(&mut app), "Input counts t=4 s=4");
+        reconnect_from_watch_only(&mut app);
+    }
+}
+
+/// A socket that stays open for the stable time proves the connection may operate, so its later
+/// refusal (an expired ticket, say) starts the count over; the refusals before it do not carry on.
+#[test]
+fn an_input_socket_refused_after_it_lasted_starts_the_count_over() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = app(Scenario::InputLastedThenRefused);
+    app.wait_for("id:device-image").expect("first frame");
+    // Two sockets refused at once, then the third stays open.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.press_key("f7").expect("advance the hub clock");
+        app.press_key("f6").expect("count the attempts");
+        app.settle();
+        if app.screen().shows("Input counts t=3 s=3") && app.press("role:button[Home]").is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the third socket did not connect: {:?}",
+            app.screen().texts()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Past the stable time on the hub's clock, then the hub refuses it.
+    for _ in 0..20 {
+        app.press_key("f7").expect("advance the hub clock");
+        app.next_change(std::time::Duration::from_millis(100))
+            .expect("apply the step");
+    }
+    app.press_key("f5").expect("refuse the lasting socket");
+    assert_eq!(run_to_input_bound(&mut app), "Input counts t=6 s=6");
+    reconnect_from_watch_only(&mut app);
 }

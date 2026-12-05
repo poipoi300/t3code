@@ -181,6 +181,10 @@ impl InputSender {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InputState {
     pub connected: bool,
+    /// An input socket of this run stayed up and usable for [`INPUT_STABLE_MS`]: the hub lets
+    /// this connection operate. A socket that opens and is closed at once (a refusal by close
+    /// code, say) is connected for a moment but never lasts.
+    pub lasted: bool,
     pub detail: Option<String>,
 }
 
@@ -234,6 +238,19 @@ struct Shared {
     frame_deadline: Option<u64>,
     rotation_cursor: Option<Orientation>,
     pending_orientation: Option<u64>,
+    /// When the current input socket opened; `None` while none is open.
+    input_opened_at: Option<u64>,
+    /// An input socket of this run lasted (see [`InputState::lasted`]).
+    input_lasted: bool,
+}
+
+impl Shared {
+    /// The open input socket has been up and usable for [`INPUT_STABLE_MS`].
+    fn input_lasting(&self, now: u64, avcc: bool) -> bool {
+        self.input_opened_at
+            .is_some_and(|at| now.saturating_sub(at) >= INPUT_STABLE_MS)
+            && self.session.can_input(avcc)
+    }
 }
 
 struct Core<P> {
@@ -328,6 +345,8 @@ impl<P: Platform + Clone + 'static> DeviceStream<P> {
                 frame_deadline: Some(now.saturating_add(FIRST_FRAME_TIMEOUT_MS)),
                 rotation_cursor: None,
                 pending_orientation: None,
+                input_opened_at: None,
+                input_lasted: false,
             }),
             notify: Rc::new(on_state),
             decode_failure: self.decode_failure,
@@ -363,6 +382,7 @@ impl<P: Platform + Clone + 'static> Core<P> {
     }
 
     fn emit(&self) {
+        let now = self.now();
         let state = {
             let shared = self.shared.borrow();
             StreamState {
@@ -375,6 +395,7 @@ impl<P: Platform + Clone + 'static> Core<P> {
                 screen: shared.session.screen.clone(),
                 input: InputState {
                     connected: shared.session.can_input(self.avcc()),
+                    lasted: shared.input_lasted || shared.input_lasting(now, self.avcc()),
                     detail: shared.input_detail.clone(),
                 },
                 duo: DuoState {
@@ -583,10 +604,9 @@ impl<P: Platform + Clone + 'static> Core<P> {
                     return self.fail(DECODE_FAILED);
                 }
             };
-            let mut opened_at = None;
             let (close, detail) = match opened {
                 Ok(mut socket) => {
-                    opened_at = Some(self.now());
+                    self.shared.borrow_mut().input_opened_at = Some(self.now());
                     drain(&mut inputs);
                     if !self.avcc() {
                         let mut shared = self.shared.borrow_mut();
@@ -640,9 +660,15 @@ impl<P: Platform + Clone + 'static> Core<P> {
             // reports a refusal by its status, and a refused upgrade whose status the platform
             // sees arrives as 1008. An abnormal close is then a down input socket: input
             // reconnects and the picture streams on.
-            let stable = opened_at
-                .is_some_and(|at| self.now().saturating_sub(at) >= INPUT_STABLE_MS)
-                && self.shared.borrow().session.can_input(self.avcc());
+            // Judged before the close takes the admission away. A refusal by close code ends the
+            // run, but one that came after a lasting socket still reports that it lasted.
+            let stable = {
+                let mut shared = self.shared.borrow_mut();
+                let stable = shared.input_lasting(self.now(), self.avcc());
+                shared.input_opened_at = None;
+                shared.input_lasted |= stable;
+                stable
+            };
             let retry = self.shared.borrow_mut().session.input_closed(
                 token,
                 close.code,

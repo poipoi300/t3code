@@ -16,7 +16,7 @@ use t3_client::{
 use t3_contracts::device::DeviceSummary;
 
 /// A hub that refuses a fresh ticket this many times in a row without a frame is not coming back
-/// on its own. The same bound applies, counted apart, to input sockets refused before one connects.
+/// on its own. The same bound applies, counted apart, to input sockets refused before one lasts.
 const MAX_TICKET_RENEWALS: u32 = 3;
 const RENEWAL_DELAY: Duration = Duration::from_secs(1);
 
@@ -146,8 +146,10 @@ pub(super) fn start<P: Platform + Clone + 'static>(
                             if state.has_frame {
                                 renewals.set(0);
                             }
-                            // Only a connected input socket proves the connection may operate.
-                            if state.input.connected {
+                            // Only an input socket that lasted proves the connection may operate:
+                            // a hub that refuses by closing the socket it just opened connects
+                            // for a moment, and that moment must not restart the count.
+                            if state.input.lasted {
                                 input_refusals.set(0);
                             }
                             mirror.state.set(Some(state.clone()));

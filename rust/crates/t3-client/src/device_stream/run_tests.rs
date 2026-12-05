@@ -1162,3 +1162,142 @@ fn only_a_lasting_input_connection_resets_the_backoff() {
     assert_eq!(times.len(), 1, "{times:?}");
     assert!((800..=1_000).contains(&times[0]), "{times:?}");
 }
+
+/// Opens the next input socket of a fresh stream on `platform` and, for iOS, admits it. The hub
+/// keeps the picture coming.
+fn open_input(platform: DevicePlatform) -> (Harness, HubSocket) {
+    let mut h = Harness::start(platform.clone());
+    let socket = HubSocket::default();
+    h.platform.hub.push_socket(socket.clone());
+    for _ in 0..200 {
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    h.settle();
+    if platform == DevicePlatform::Ios {
+        socket.push(Frame::Binary(vec![0x83]));
+        h.settle();
+    }
+    assert!(h.last().input.connected, "{platform:?}");
+    (h, socket)
+}
+
+const REFUSALS: [(DevicePlatform, u16); 4] = [
+    (DevicePlatform::Android, 1008),
+    (DevicePlatform::Android, 4401),
+    (DevicePlatform::Ios, 1008),
+    (DevicePlatform::Ios, 4401),
+];
+
+/// A hub that refuses input by closing the socket it just let open (Android, or iOS after
+/// admission) has connected for a moment, but never reports a socket that lasted: the mirror
+/// counts that refusal against its bound.
+#[test]
+fn an_input_socket_closed_with_a_refusal_soon_after_opening_never_lasted() {
+    for (platform, code) in REFUSALS {
+        for open_for in [0, INPUT_STABLE_MS - 1] {
+            let (mut h, socket) = open_input(platform.clone());
+            h.advance(open_for);
+            socket.close(code, "operate missing");
+            h.settle();
+            assert_eq!(
+                h.ended(),
+                Some(StreamEnd::InputRefused),
+                "{platform:?} {code} after {open_for} ms"
+            );
+            assert!(
+                h.states.borrow().iter().all(|state| !state.input.lasted),
+                "{platform:?} {code} after {open_for} ms: a refused socket counted as lasting"
+            );
+        }
+    }
+}
+
+/// A socket that stays up for the stable time reports so while it is open, and a refusal after
+/// it still ends the run as a refusal.
+#[test]
+fn an_input_socket_refused_after_it_lasted_reports_that_it_lasted() {
+    for (platform, code) in REFUSALS {
+        let (mut h, socket) = open_input(platform.clone());
+        h.advance(INPUT_STABLE_MS - 1);
+        assert!(!h.last().input.lasted, "{platform:?} {code}");
+        h.advance(1_001);
+        assert!(h.last().input.lasted, "{platform:?} {code}: still open");
+        socket.close(code, "ticket expired");
+        h.settle();
+        assert_eq!(
+            h.ended(),
+            Some(StreamEnd::InputRefused),
+            "{platform:?} {code}"
+        );
+        assert!(
+            h.last().input.lasted,
+            "{platform:?} {code}: after the refusal"
+        );
+    }
+}
+
+/// Runs the fake clock a millisecond at a time until the next input socket attempt, at most
+/// `ms`, and returns how long that took.
+fn next_attempt(h: &mut Harness, ms: u64) -> u64 {
+    let start = h.platform.base.monotonic_ms();
+    let seen = h.platform.hub.socket_urls().len();
+    for _ in 0..ms {
+        h.advance(1);
+        if h.platform.hub.socket_urls().len() > seen {
+            return h.platform.base.monotonic_ms() - start;
+        }
+    }
+    panic!("no input socket attempt within {ms} ms");
+}
+
+/// iOS input counts only once the helper admits the socket: an open socket it never admits does
+/// not start the delays over however long it stays, and neither does an admitted one dropped
+/// just short of the stable time. One admitted for the stable time does.
+#[test]
+fn ios_backoff_resets_only_after_an_admitted_socket_lasts() {
+    let mut h = Harness::start(DevicePlatform::Ios);
+    for _ in 0..400 {
+        h.platform.hub.push_still(HubReply::Body(png(100, 200)));
+    }
+    h.settle();
+    // Attempts at 0 and 1 s fail; the next waits two seconds.
+    let wait = next_attempt(&mut h, 1_100);
+    assert!((800..=1_000).contains(&wait), "{wait}");
+    let unadmitted = HubSocket::default();
+    h.platform.hub.push_socket(unadmitted.clone());
+    let wait = next_attempt(&mut h, 2_100);
+    assert!((1_600..=2_000).contains(&wait), "{wait}");
+    h.advance(INPUT_STABLE_MS + 1_000);
+    assert!(!h.last().input.connected && !h.last().input.lasted);
+    unadmitted.close(1006, "");
+    h.settle();
+    let short = HubSocket::default();
+    h.platform.hub.push_socket(short.clone());
+    let wait = next_attempt(&mut h, 4_100);
+    assert!(
+        (3_200..=4_000).contains(&wait),
+        "{wait}: a socket never admitted started the delays over"
+    );
+    short.push(Frame::Binary(vec![0x83]));
+    h.settle();
+    assert!(h.last().input.connected);
+    h.advance(INPUT_STABLE_MS - 1);
+    short.close(1006, "");
+    h.settle();
+    let stable = HubSocket::default();
+    h.platform.hub.push_socket(stable.clone());
+    let wait = next_attempt(&mut h, 8_100);
+    assert!(
+        (6_400..=8_000).contains(&wait),
+        "{wait}: a socket admitted for less than the stable time started the delays over"
+    );
+    assert!(h.states.borrow().iter().all(|state| !state.input.lasted));
+    stable.push(Frame::Binary(vec![0x83]));
+    h.settle();
+    h.advance(INPUT_STABLE_MS);
+    assert!(h.last().input.lasted);
+    stable.close(1006, "");
+    h.settle();
+    let wait = next_attempt(&mut h, 1_100);
+    assert!((800..=1_000).contains(&wait), "{wait}");
+}

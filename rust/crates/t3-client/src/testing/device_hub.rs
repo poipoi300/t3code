@@ -123,6 +123,10 @@ impl HubSocket {
     pub fn push(&self, frame: Frame) {
         let _ = self.incoming.unbounded_send(Ok(frame));
     }
+    /// serve-sim's helper admits the input socket: its ready message (`0x83`).
+    pub fn admit(&self) {
+        self.push(Frame::Binary(vec![0x83]));
+    }
     /// The hub closes the socket with a close frame.
     pub fn close(&self, code: u16, reason: &str) {
         *self.shared.close_info.borrow_mut() = Some(SocketClose {
