@@ -23,6 +23,7 @@ use t3_client::view_logic::session::timestamps::{
 };
 use t3_client::view_logic::shell::release_notes::{
     NoteText, ReleaseHeading, ReleaseLinkLabel, ReleaseNotesView, release_age_days, release_url,
+    strip_decoded,
 };
 use t3_contracts::ipc::{
     DesktopUpdateActionResultSchema, DesktopUpdateCheckResultSchema, DesktopUpdateStateSchema,
@@ -295,13 +296,13 @@ fn block_depth(blocks: &[Block]) -> usize {
 /// A link leaves its text, an image its alt text and a footnote reference its label as written
 /// (the note's footnotes are dropped). Nothing in a note loads or opens, and text the parser
 /// decoded from entities loses the characters the note filter removes
-/// ([`strip_decoded`](t3_client::view_logic::shell::release_notes::strip_decoded)).
-fn guard_inlines(inlines: &mut Vec<Inline>) {
+/// ([`strip_decoded`]).
+fn guard_inlines(inlines: &mut Vec<Inline>, keep_newlines: bool) {
     let mut out = Vec::with_capacity(inlines.len());
     for mut inline in std::mem::take(inlines) {
         match &mut inline {
             Inline::Link { content, .. } => {
-                guard_inlines(content);
+                guard_inlines(content, keep_newlines);
                 out.append(content);
                 continue;
             }
@@ -322,7 +323,7 @@ fn guard_inlines(inlines: &mut Vec<Inline>) {
             | Inline::Highlight { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
-            | Inline::Small { content } => guard_inlines(content),
+            | Inline::Small { content } => guard_inlines(content, keep_newlines),
             Inline::Custom(node) => {
                 // The parser makes no custom nodes without plugins; keep only its text.
                 out.push(Inline::text(node.text.clone()));
@@ -336,31 +337,40 @@ fn guard_inlines(inlines: &mut Vec<Inline>) {
         if let Inline::Text { text } | Inline::Keyboard { text } | Inline::Code { code: text } =
             inline
         {
-            *text = t3_client::view_logic::shell::release_notes::strip_decoded(text);
+            *text = strip_decoded(text, keep_newlines);
         }
     }
     *inlines = out;
 }
 
-fn guard_blocks(blocks: &mut Vec<Block>) {
+fn guard_blocks(blocks: &mut Vec<Block>, keep_newlines: bool) {
     for block in blocks.iter_mut() {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => guard_inlines(content),
-            Block::Blockquote { children, .. } => guard_blocks(children),
+            Block::Paragraph { content } | Block::Heading { content, .. } => {
+                guard_inlines(content, keep_newlines)
+            }
+            Block::Blockquote { children, .. } => guard_blocks(children, keep_newlines),
             Block::List { items, .. } => {
                 for item in items {
-                    guard_blocks(&mut item.children);
+                    guard_blocks(&mut item.children, keep_newlines);
                 }
             }
             Block::Details {
                 summary, children, ..
             } => {
-                guard_inlines(summary);
-                guard_blocks(children);
+                guard_inlines(summary, keep_newlines);
+                guard_blocks(children, keep_newlines);
+            }
+            // The info string decodes entities, and its language shows as a label.
+            Block::CodeBlock(code) => {
+                for label in [&mut code.language, &mut code.meta].into_iter().flatten() {
+                    *label = strip_decoded(label, false);
+                }
+                guard_inlines(&mut code.content, keep_newlines);
             }
             Block::Table(table) => {
                 for cell in table.head.iter_mut().chain(table.rows.iter_mut().flatten()) {
-                    guard_inlines(&mut cell.content);
+                    guard_inlines(&mut cell.content, keep_newlines);
                 }
             }
             _ => {}
@@ -370,8 +380,9 @@ fn guard_blocks(blocks: &mut Vec<Block>) {
 }
 
 /// A note's Markdown as the view shows it, with no link, image or footnote, or `None` when it
-/// nests too deeply to build.
-pub fn guarded_note_document(source: &str) -> Option<Document> {
+/// nests too deeply to build. A `single_line` note (stats, an item, the footer) keeps no line
+/// break that an entity decodes into.
+pub fn guarded_note_document(source: &str, single_line: bool) -> Option<Document> {
     let mut document = Parser::new()
         .options(MarkdownOptions {
             html: false,
@@ -384,7 +395,7 @@ pub fn guarded_note_document(source: &str) -> Option<Document> {
         return None;
     }
     document.footnotes.clear();
-    guard_blocks(&mut document.blocks);
+    guard_blocks(&mut document.blocks, !single_line);
     Some(document)
 }
 
@@ -397,7 +408,7 @@ fn note_classes() -> nsh_base::text_view::TextViewClasses {
 }
 
 /// One note text: Markdown through the guard, or the text as written.
-pub fn note_text(note: &NoteText) -> AnyElement {
+pub fn note_text(note: &NoteText, single_line: bool) -> AnyElement {
     let plain = |value: &str| {
         text(SharedString::from(value.to_owned()))
             .app_class(tw("text-xs leading-5 text-popover-foreground"))
@@ -407,7 +418,7 @@ pub fn note_text(note: &NoteText) -> AnyElement {
         NoteText::Plain(value) => return plain(value),
         NoteText::Markdown(value) => value,
     };
-    let Some(document) = guarded_note_document(source) else {
+    let Some(document) = guarded_note_document(source, single_line) else {
         return plain(source);
     };
     nsh_base::text_view()
@@ -493,7 +504,7 @@ pub fn release_notes_panel(
             }),
         };
         let link_label: AnyElement = match &note.link_label {
-            ReleaseLinkLabel::Stats(stats) => note_text(stats),
+            ReleaseLinkLabel::Stats(stats) => note_text(stats, true),
             ReleaseLinkLabel::ViewRelease => text(t("View release on GitHub")).into_element(),
             ReleaseLinkLabel::MoreChanges(count) => text(if *count == 1 {
                 t("1 more change on GitHub")
@@ -514,7 +525,7 @@ pub fn release_notes_panel(
                     .child(
                         view()
                             .app_class(tw("min-w-0 flex-1"))
-                            .child(note_text(item)),
+                            .child(note_text(item, true)),
                     ),
             );
         }
@@ -526,12 +537,12 @@ pub fn release_notes_panel(
                         .role(AccessibilityRole::Header)
                         .app_class(tw("mb-1 text-xs leading-4 font-semibold text-foreground"))
                 }))
-                .child(note.intro.as_ref().map(note_text))
+                .child(note.intro.as_ref().map(|intro| note_text(intro, false)))
                 .child((!note.items.is_empty()).then_some(items))
                 .child(note.footer.as_ref().map(|footer| {
                     view()
                         .app_class(tw("mt-2 font-semibold"))
-                        .child(note_text(footer))
+                        .child(note_text(footer, true))
                 }))
                 .child(
                     note.release_url
@@ -644,7 +655,7 @@ mod tests {
             "![a&#x202e;b](https://example.com/i.png)",
             "a&#7;b",
         ] {
-            let document = guarded_note_document(source).expect("shallow");
+            let document = guarded_note_document(source, false).expect("shallow");
             let mut shown = String::new();
             shown_text(&inlines(&document), &mut shown);
             assert!(
@@ -658,6 +669,31 @@ mod tests {
                 shown.starts_with('a') && shown.ends_with('b'),
                 "{source:?} shows {shown:?}"
             );
+        }
+    }
+
+    /// A code block's info string decodes entities too, and its language shows as a label.
+    #[test]
+    fn a_code_block_label_cannot_bring_back_a_hidden_character() {
+        let document = guarded_note_document("```a&#x202e;b before&#x2060;after\ncode\n```", false)
+            .expect("shallow");
+        let [Block::CodeBlock(code)] = document.blocks.as_slice() else {
+            panic!("one code block, got {:?}", document.blocks);
+        };
+        assert_eq!(code.language.as_deref(), Some("ab"));
+        assert_eq!(code.meta.as_deref(), Some("beforeafter"));
+    }
+
+    /// Stats, items and the footer are single lines: an encoded separator is a space there,
+    /// as the same character written out is.
+    #[test]
+    fn an_entity_cannot_break_a_single_line_note() {
+        for (single_line, shown) in [(true, "a b c"), (false, "a\nb\nc")] {
+            let document =
+                guarded_note_document("a&#x2028;b&#x2029;c", single_line).expect("shallow");
+            let mut text = String::new();
+            shown_text(&inlines(&document), &mut text);
+            assert_eq!(text, shown, "single_line: {single_line}");
         }
     }
 
@@ -698,7 +734,7 @@ mod tests {
             ("[footer-cursor](cursor://file/etc/shadow)", "footer-cursor"),
             ("**[bold](vscode://file/x)**", "bold"),
         ] {
-            let document = guarded_note_document(source).expect("shallow");
+            let document = guarded_note_document(source, false).expect("shallow");
             let content = inlines(&document);
             assert!(!opens_anything(&content), "{source}: {content:?}");
             let text: String = content.iter().map(Inline::plain_text).collect();
@@ -708,8 +744,9 @@ mod tests {
 
     #[test]
     fn a_footnote_reference_reads_as_written() {
-        let document = guarded_note_document("Footnote[^fn1]\n\n[^fn1]: https://evil.example")
-            .expect("shallow");
+        let document =
+            guarded_note_document("Footnote[^fn1]\n\n[^fn1]: https://evil.example", false)
+                .expect("shallow");
         assert!(document.footnotes.is_empty());
         let content = inlines(&document);
         assert!(!opens_anything(&content), "{content:?}");
@@ -729,9 +766,11 @@ mod tests {
 
     #[test]
     fn images_become_alt_text_and_html_stays_text() {
-        let document =
-            guarded_note_document("![pixel](https://evil.test/p.png) <img src=x onerror=y>")
-                .expect("shallow");
+        let document = guarded_note_document(
+            "![pixel](https://evil.test/p.png) <img src=x onerror=y>",
+            false,
+        )
+        .expect("shallow");
         let content = inlines(&document);
         assert!(
             content
@@ -747,8 +786,8 @@ mod tests {
     #[test]
     fn a_document_nested_past_its_budget_is_refused() {
         let deep = format!("{} deep", "> ".repeat(MAX_DOCUMENT_DEPTH + 2));
-        assert!(guarded_note_document(&deep).is_none());
+        assert!(guarded_note_document(&deep, false).is_none());
         let shallow = format!("{} ok", "> ".repeat(MAX_DOCUMENT_DEPTH - 1));
-        assert!(guarded_note_document(&shallow).is_some());
+        assert!(guarded_note_document(&shallow, false).is_some());
     }
 }

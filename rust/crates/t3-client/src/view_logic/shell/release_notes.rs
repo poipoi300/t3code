@@ -127,7 +127,11 @@ pub fn release_history_url(repository: Option<&str>) -> String {
 /// release; what is kept is percent-encoded (`encodeURIComponent`) into one path segment.
 pub fn release_url(version: Option<&str>, repository: Option<&str>) -> Option<String> {
     let version = version.filter(|v| v.len() <= MAX_RELEASE_NOTE_LABEL_BYTES)?;
-    let version = Some(version.trim()).filter(|v| !v.is_empty())?;
+    // `String.prototype.trim`: Unicode white space and a byte-order mark, but not U+0085.
+    let version = Some(
+        version.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')),
+    )
+    .filter(|v| !v.is_empty())?;
     if version
         .chars()
         .any(|c| unsafe_char(c, false) || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -159,15 +163,24 @@ fn count(number: &WireNumber) -> u64 {
 }
 
 /// Characters that can reorder or hide what a reader sees
-/// ([`crate::view_logic::is_invisible_format`]), and controls other than a line break.
+/// ([`crate::view_logic::is_invisible_format`]), noncharacters, and controls other than a line
+/// break.
 fn unsafe_char(c: char, keep_newlines: bool) -> bool {
-    crate::view_logic::is_invisible_format(c) || (c.is_control() && !(keep_newlines && c == '\n'))
+    crate::view_logic::is_invisible_format(c)
+        || is_noncharacter(c)
+        || (c.is_control() && !(keep_newlines && c == '\n'))
+}
+
+/// Unicode's 66 noncharacters: U+FDD0..=U+FDEF and the last two code points of each plane.
+fn is_noncharacter(c: char) -> bool {
+    let c = c as u32;
+    (0xFDD0..=0xFDEF).contains(&c) || c & 0xFFFE == 0xFFFE
 }
 
 /// Text a Markdown parser decoded from a note that [`bound_text`] already filtered: an entity
 /// such as `&#x202e;` decodes into a character that filter removes from the source, so it is
-/// removed again here, with the same rules and no length bound.
-pub fn strip_decoded(text: &str) -> String {
+/// removed again here, with the same rules as the field's and no length bound.
+pub fn strip_decoded(text: &str, keep_newlines: bool) -> String {
     text.chars()
         .filter_map(|c| {
             let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
@@ -175,7 +188,7 @@ pub fn strip_decoded(text: &str) -> String {
             } else {
                 c
             };
-            if unsafe_char(c, true) {
+            if unsafe_char(c, keep_newlines) {
                 c.is_control().then_some(' ')
             } else {
                 Some(c)
@@ -635,6 +648,48 @@ mod tests {
             "abcd e f"
         );
         assert_eq!(bound_text("a\u{2028}b\u{2029}c", 100, true), "a\nb\nc");
+    }
+
+    #[test]
+    fn a_release_link_trims_the_version_as_javascript_does() {
+        const CLEAN: &str = "https://github.com/pingdotgg/t3code/releases/tag/v1.2.0";
+        // `String.prototype.trim` removes a byte-order mark and keeps U+0085, a control.
+        for (version, expected) in [
+            ("\u{feff}1.2.0", Some(CLEAN)),
+            ("1.2.0\u{feff}", Some(CLEAN)),
+            ("\u{a0}1.2.0\u{3000}", Some(CLEAN)),
+            ("\u{85}1.2.0", None),
+            ("1.2.0\u{85}", None),
+            ("1.\u{feff}2.0", None),
+        ] {
+            assert_eq!(
+                release_url(Some(version), None).as_deref(),
+                expected,
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn noncharacters_are_removed_from_notes_and_versions() {
+        let text = "a\u{fdd0}b\u{fdef}c\u{fffe}d\u{ffff}e\u{10ffff}f";
+        assert_eq!(bound_text(text, 100, false), "abcdef");
+        assert_eq!(strip_decoded(text, true), "abcdef");
+        assert_eq!(release_url(Some("1.2.0\u{fdd0}"), None), None);
+        // Neighbours of the noncharacters stay.
+        assert_eq!(
+            bound_text("\u{fdcf}\u{fdf0}\u{fffd}", 100, false),
+            "\u{fdcf}\u{fdf0}\u{fffd}"
+        );
+    }
+
+    #[test]
+    fn decoded_text_breaks_lines_only_where_the_field_keeps_them() {
+        assert_eq!(strip_decoded("a\u{2028}b\u{2029}c\rd", true), "a\nb\nc\nd");
+        assert_eq!(
+            strip_decoded("a\u{2028}b\u{2029}c\nd\u{7}e", false),
+            "a b c d e"
+        );
     }
 
     #[test]
