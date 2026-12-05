@@ -556,6 +556,13 @@ pub(crate) fn html_document_with(
         images,
         shortcuts: controls.shortcuts.clone(),
     };
+    // TS HtmlRenderFrame: the timeline row is pinned while the page's image is shown over it,
+    // and released when the viewer closes or goes.
+    if let (Some(images), Some(pin)) = (images, use_context::<super::mcp::FullscreenPin>()) {
+        let id = super::mcp::next_frame_id();
+        effect(move || pin.set(id, images.with(Option::is_some)));
+        cleanup(move || pin.set(id, false));
+    }
     let content = frame.content;
     let zoom = controls.zoom;
     let initial = json!({"appearance":appearance(),"variables":theme_variables()}).to_string();

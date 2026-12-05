@@ -34,7 +34,7 @@ use crate::screens::thread::rows::assistant::{
 };
 use crate::screens::thread::rows::compaction::context_compaction_timeline_row;
 use crate::screens::thread::rows::embed::{
-    GuestAvailability, html_render_dialog_host, html_render_frame, mcp_app_frame,
+    FullscreenPin, GuestAvailability, html_render_dialog_host, html_render_frame, mcp_app_frame,
     provide_guest_availability, reader_awaited,
 };
 use crate::screens::thread::rows::events::{EventRowContext, v2_event_timeline_row};
@@ -799,6 +799,9 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         .thread
         .as_ref()
         .and_then(|_| html_render_dialog_host());
+    // TS `fullscreenAppRowId`: one per list, so a pin never outlives its thread's timeline.
+    let pin = FullscreenPin::provide();
+    let pinned = computed(move || pin.held());
     let state = options.state;
     let mut thread = options.thread.clone();
     if let Some(context) = &mut thread
@@ -876,7 +879,7 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         state.len()
     });
     let viewport = viewport.map(|viewport| {
-        viewport.with_indexed_rows(
+        viewport.hold_follow_while(pinned).with_indexed_rows(
             count,
             move |index| state.model.with(|model| model.key_at(index)),
             move |key| state.model.with(|model| model.index_for_key(key)),
@@ -1010,7 +1013,7 @@ pub fn messages_timeline(rows: TimelineRows, options: BlockListOptions) -> impl 
         ))
     })
     // NSH keys() re-hashes the entire reply on a new tail block; key only mounted cells above.
-    .follow_end(px(1.0))
+    .follow_end_while(move || (!pinned.get()).then_some(px(1.0)))
     .estimated_item_size(px(120.0))
     .content_padding_y(px(16.0))
     .header(view().child(header.map(|header| header())))

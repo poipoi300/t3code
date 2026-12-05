@@ -78,7 +78,45 @@ thread_local! {
     static NEXT_FRAME: Cell<u64> = const { Cell::new(0) };
 }
 
-fn next_frame_id() -> u64 {
+/// TS MessagesTimeline's `fullscreenAppRowId`: the guest view shown over this timeline, by its
+/// frame id. While one is, the timeline does not follow its end (TS `maintainScrollAtEnd` off and
+/// the row always rendered), so rows streamed in below never scroll that row out of the list and
+/// unmount the app with its state. Only the host sets it: an app is full screen only through
+/// [`AppFrame::request_display_mode`]'s checks (the reader's own activation in the app).
+#[derive(Clone, Copy)]
+pub(crate) struct FullscreenPin(Signal<Option<u64>>);
+
+impl FullscreenPin {
+    /// A pin for the timeline built under this call.
+    pub(crate) fn provide() -> Self {
+        let pin = Self(signal(None));
+        provide_context(pin);
+        pin
+    }
+
+    /// Whether a view is shown full screen over the timeline (tracked).
+    pub(crate) fn held(self) -> bool {
+        self.0.with(Option::is_some)
+    }
+
+    /// `id` is shown full screen over the timeline, or no longer is. A view releases only its own
+    /// pin; the timeline may already be gone.
+    pub(super) fn set(self, id: u64, fullscreen: bool) {
+        let current = untracked(|| self.0.try_get()).flatten();
+        let next = if fullscreen {
+            Some(id)
+        } else if current == Some(id) {
+            None
+        } else {
+            return;
+        };
+        if current != next {
+            self.0.try_set(next);
+        }
+    }
+}
+
+pub(super) fn next_frame_id() -> u64 {
     NEXT_FRAME.with(|next| {
         next.set(next.get() + 1);
         next.get()
@@ -182,6 +220,8 @@ struct AppFrame<P: Platform + Clone + 'static> {
     awaiting: Memo<bool>,
     /// A download is being confirmed or saved; the app's next one is refused meanwhile.
     saving: Signal<bool>,
+    /// The timeline this app is in, held while the app is full screen.
+    pin: Option<FullscreenPin>,
 }
 
 impl<P: Platform + Clone + 'static> AppFrame<P> {
@@ -191,6 +231,9 @@ impl<P: Platform + Clone + 'static> AppFrame<P> {
             DisplayMode::Inline if slot.get() == Some(self.id) => slot.set(None),
             DisplayMode::Inline => {}
         });
+        if let Some(pin) = self.pin {
+            pin.set(self.id, mode == DisplayMode::Fullscreen);
+        }
         let _ = self.display.try_set(mode);
     }
 
@@ -550,6 +593,7 @@ fn mcp_document<P: Platform + Clone + 'static>(
         fullscreen_supported,
         awaiting,
         saving: signal(false),
+        pin: use_context::<FullscreenPin>(),
     };
     cleanup({
         let (generation, frame) = (frame.generation.clone(), frame.clone());
@@ -784,6 +828,7 @@ mod tests {
             fullscreen_supported: true,
             awaiting: computed(|| false),
             saving: signal(false),
+            pin: use_context::<FullscreenPin>(),
         }
     }
 
@@ -923,6 +968,84 @@ mod tests {
         let mut app = start::<FullScreenGate>();
         app.wait_for("text:Full screen gate finished")
             .expect("gate assertions passed");
+    }
+
+    #[component]
+    fn FullScreenPinned() -> impl IntoElement {
+        let pin = FullscreenPin::provide();
+        let waiting = signal(false);
+        let a = AppFrame {
+            awaiting: computed(move || waiting.get()),
+            ..frame()
+        };
+        step_aside(&a);
+        let b = frame();
+        let mounted = signal(false);
+        let (unclicked, clicked) = (a.clone(), a.clone());
+        let control = |label: &'static str, action: Box<dyn Fn()>| {
+            button(
+                ButtonContent::Label(label.into()),
+                ButtonVariant::Ghost,
+                ButtonSize::Xs,
+                || false,
+                move || action(),
+            )
+        };
+        view()
+            .child(control(
+                "Unclicked",
+                Box::new(move || {
+                    unclicked.request_display_mode("fullscreen", false);
+                }),
+            ))
+            .child(control(
+                "Clicked",
+                Box::new(move || {
+                    clicked.request_display_mode("fullscreen", true);
+                }),
+            ))
+            .child(control(
+                "Other inline",
+                Box::new(move || b.show(DisplayMode::Inline)),
+            ))
+            .child(control("Wait", Box::new(move || waiting.set(true))))
+            .child(control(
+                "Toggle row",
+                Box::new(move || mounted.update(|mounted| *mounted = !*mounted)),
+            ))
+            .child(when(mounted, || {
+                // A row whose app is full screen when the list drops it.
+                let c = frame();
+                c.request_display_mode("fullscreen", true);
+                cleanup(move || c.show(DisplayMode::Inline));
+                text("row")
+            }))
+            .child(text(move || format!("pinned {}", pin.held())))
+    }
+
+    #[test]
+    fn only_a_full_screen_app_pins_the_timeline_and_every_way_out_releases_it() {
+        let mut app = start::<FullScreenPinned>();
+        app.wait_for("pinned false").expect("unpinned");
+        app.press("role:button[Unclicked]").expect("request");
+        app.wait(std::time::Duration::from_millis(50))
+            .expect("settle");
+        assert!(app.screen().shows("pinned false"), "an app pinned itself");
+        app.press("role:button[Clicked]").expect("request");
+        app.wait_for("pinned true").expect("pinned");
+        // Another app going inline leaves this one's pin.
+        app.press("role:button[Other inline]").expect("inline");
+        app.wait(std::time::Duration::from_millis(50))
+            .expect("settle");
+        assert!(app.screen().shows("pinned true"));
+        // Stepping aside for the reader releases it.
+        app.press("role:button[Wait]").expect("awaited");
+        app.wait_for("pinned false").expect("released");
+        // So does the row leaving while full screen.
+        app.press("role:button[Toggle row]").expect("mount");
+        app.wait_for("pinned true").expect("pinned by the row");
+        app.press("role:button[Toggle row]").expect("unmount");
+        app.wait_for("pinned false").expect("released with the row");
     }
 
     #[component]

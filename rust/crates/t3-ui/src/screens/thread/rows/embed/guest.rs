@@ -1,7 +1,7 @@
 mod html;
 mod image;
 mod mcp;
-pub(crate) use mcp::reader_awaited;
+pub(crate) use mcp::{FullscreenPin, reader_awaited};
 
 use std::collections::BTreeMap;
 

@@ -11,7 +11,7 @@ use crate::runtime::Shared;
 
 mod guest;
 
-pub(crate) use guest::{PageLinks, html_document, reader_awaited};
+pub(crate) use guest::{FullscreenPin, PageLinks, html_document, reader_awaited};
 
 pub type TimelineRow = Memo<Option<Shared<MessagesTimelineRow>>>;
 

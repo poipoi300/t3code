@@ -191,6 +191,8 @@ struct Visit {
     follow_pending: bool,
     frame: Option<Measurement>,
     indexed: Option<IndexedRows>,
+    /// While true, growth never scrolls the list to its end (a row shown full screen over it).
+    held: Option<Memo<bool>>,
 }
 
 /// One mounted visit; the list owns its keyed splices and height index.
@@ -228,6 +230,7 @@ impl TimelineViewport {
                 follow_pending: false,
                 frame: None,
                 indexed: None,
+                held: None,
             }),
         };
         // Synchronizes data arriving after an empty/loading mount with the native list.
@@ -262,6 +265,19 @@ impl TimelineViewport {
             after_answer(move || self.position());
         });
         self
+    }
+
+    /// TS `maintainScrollAtEnd={false}` while `held`: content growth leaves the list where it is,
+    /// at its end too, and following resumes on the next growth after it is let go.
+    pub fn hold_follow_while(self, held: Memo<bool>) -> Self {
+        self.visit.with(|visit| visit.held = Some(held));
+        self
+    }
+
+    fn held(self) -> bool {
+        self.visit
+            .with(|visit| visit.held)
+            .is_some_and(|held| held.get_untracked())
     }
 
     fn row_count(self) -> usize {
@@ -369,7 +385,9 @@ impl TimelineViewport {
     }
 
     fn content_changed(self) {
-        if self.follow.get_untracked() != TimelineFollow::Following || self.dragging.get_untracked()
+        if self.follow.get_untracked() != TimelineFollow::Following
+            || self.dragging.get_untracked()
+            || self.held()
         {
             return;
         }
@@ -385,6 +403,7 @@ impl TimelineViewport {
                 self.visit.with(|v| v.follow_pending = false);
                 if self.follow.get_untracked() == TimelineFollow::Following
                     && !self.dragging.get_untracked()
+                    && !self.held()
                 {
                     self.element.scroll_to_end(false);
                 }

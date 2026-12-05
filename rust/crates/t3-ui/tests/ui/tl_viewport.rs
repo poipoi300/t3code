@@ -71,6 +71,8 @@ fn ViewportFixture() -> impl IntoElement {
     ));
     let other = signal(false);
     let empty = signal(false);
+    // A row shown full screen over the list (`FullscreenPin`).
+    let held = signal(false);
     let current: Stored<Option<FixtureViewport>> = stored(None);
     let height_reads = stored(0usize);
     let sampled_reads = signal(0usize);
@@ -129,6 +131,7 @@ fn ViewportFixture() -> impl IntoElement {
                 .child(control("empty", move || {
                     empty.update(|empty| *empty = !*empty)
                 }))
+                .child(control("hold", move || held.update(|held| *held = !*held)))
                 .child(control("sample", move || {
                     sampled_reads.set(height_reads.get());
                     sampled_keys.set(key_updates.get());
@@ -171,7 +174,8 @@ fn ViewportFixture() -> impl IntoElement {
                         thread: ThreadId(if other { "other" } else { "thread" }.into()),
                     },
                     keys,
-                );
+                )
+                .hold_follow_while(computed(move || held.get()));
                 current.with(|v| *v = Some(FixtureViewport { viewport, keys }));
                 let list = virtual_list(count, move |at| {
                     let row =
@@ -210,6 +214,8 @@ fn ViewportFixture() -> impl IntoElement {
                         }))
                 })
                 .estimated_item_size(px(120.0))
+                // As the production list: NSH's own follow, off while a row is held.
+                .follow_end_while(move || (!held.get()).then_some(px(1.0)))
                 .content_padding_y(px(16.0))
                 .flex_1()
                 .test_id("viewport-list");
@@ -352,6 +358,32 @@ fn counter(screen: &Screen, prefix: &str) -> usize {
         .into_iter()
         .find_map(|text| text.strip_prefix(prefix).and_then(|n| n.parse().ok()))
         .expect("height read counter")
+}
+
+#[test]
+fn a_held_timeline_stays_put_as_its_tail_streams_and_follows_again_once_let_go() {
+    let mut app = start(DESKTOP);
+    assert_at_end(&app);
+    app.press("id:hold").expect("a row goes full screen");
+    let tail_before = bounds(app.screen(), "tail-row").origin.y;
+    for _ in 0..3 {
+        app.press("id:stream")
+            .expect("stream under the full-screen row");
+        assert!(app.settle());
+        assert_eq!(
+            bounds(app.screen(), "tail-row").origin.y,
+            tail_before,
+            "the list did not scroll"
+        );
+    }
+    assert!(
+        app.screen().shows("following"),
+        "follow is held, not released"
+    );
+    app.press("id:hold").expect("back inline");
+    app.press("id:stream").expect("stream again");
+    assert!(app.settle());
+    assert_at_end(&app);
 }
 
 #[test]
