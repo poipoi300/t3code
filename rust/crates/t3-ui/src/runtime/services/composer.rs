@@ -920,6 +920,131 @@ mod tests {
     }
 
     #[test]
+    fn stash_storage_errors_distinguish_refusal_from_a_committed_stash_after_reload() {
+        use futures::{executor::LocalPool, task::LocalSpawnExt};
+        use t3_client::{
+            ClientStore,
+            testing::FakePlatform,
+            thread_views::composer::{stash_service, target::ComposerTarget},
+            types::{EnvironmentId, ThreadId},
+        };
+        use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
+
+        for after_commit in [false, true] {
+            let mut pool = LocalPool::new();
+            let platform = FakePlatform::default();
+            let spawner = pool.spawner();
+            let new_window = || {
+                let spawner = spawner.clone();
+                ClientRuntime::new(
+                    platform.clone(),
+                    ClientStore::default(),
+                    OrchestrationV2CreationSource::Web,
+                    Rc::new(move |future| spawner.spawn_local(future).expect("spawn client task")),
+                )
+            };
+            let runtime = new_window();
+            let key = ThreadKey {
+                environment: EnvironmentId("env".into()),
+                thread: ThreadId("first".into()),
+            };
+            let target = ComposerTarget::Thread(key.clone());
+            let binding = prompt_stash(&runtime, target.clone());
+            pool.run_until_stalled();
+            let drafts = runtime.composer_drafts();
+            let saved_prompt = if after_commit { "Earlier" } else { "Parked" };
+            drafts
+                .set_prompt(&key, saved_prompt.into(), saved_prompt.len())
+                .expect("type prompt");
+            pool.run_until(drafts.flush())
+                .expect("persist the existing draft");
+            drafts
+                .set_prompt(&key, "Parked".into(), 6)
+                .expect("edit prompt before stashing");
+            if !after_commit {
+                platform.fail_next_transaction_in(&stash_service::storage_key().namespace);
+            }
+            let result = if after_commit {
+                let release = platform.defer_transaction();
+                let operation = binding.stash_current();
+                let (finish, mut done) = futures::channel::oneshot::channel();
+                spawner
+                    .spawn_local(async move {
+                        let _ = finish.send(operation.await);
+                    })
+                    .expect("start stash");
+                pool.run_until_stalled();
+                assert!(done.try_recv().expect("stash still running").is_none());
+                platform.fail_next_read("current");
+                release.send(()).expect("release held stash transaction");
+                pool.run_until(done).expect("stash completed")
+            } else {
+                pool.run_until(binding.stash_current())
+            };
+            let expected = if after_commit {
+                let Ok(completion) = result else {
+                    panic!("a committed stash should succeed with a draft warning");
+                };
+                let [notice] = completion.notices.as_slice() else {
+                    panic!("expected one draft warning");
+                };
+                assert_eq!(notice.variant, crate::ui::toast::Variant::Warning);
+                assert_eq!(
+                    notice.title.resolve().to_string(),
+                    "Prompt stashed, but the composer draft could not be saved"
+                );
+                ""
+            } else {
+                let Err(notice) = result else {
+                    panic!("an unsuccessful stash should show an error");
+                };
+                assert_eq!(notice.variant, crate::ui::toast::Variant::Error);
+                assert_eq!(
+                    notice.title.resolve().to_string(),
+                    "Could not stash this prompt"
+                );
+                assert_eq!(
+                    notice
+                        .description
+                        .expect("storage recovery instructions")
+                        .resolve()
+                        .to_string(),
+                    "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again."
+                );
+                "Parked"
+            };
+            assert_eq!(&*drafts.view(&key).prompt, expected);
+            assert_eq!(binding.snapshot().entries.len(), usize::from(after_commit));
+            let reloaded = new_window();
+            let reloaded_stash = prompt_stash(&reloaded, target);
+            pool.run_until_stalled();
+            assert_eq!(&*reloaded.composer_drafts().view(&key).prompt, expected);
+            assert_eq!(
+                reloaded_stash.snapshot().entries.len(),
+                usize::from(after_commit)
+            );
+            if after_commit {
+                assert_eq!(reloaded_stash.snapshot().entries[0].prompt, "Parked");
+            }
+        }
+    }
+
+    #[test]
+    fn stashing_reports_that_file_uploads_need_to_finish() {
+        let Err(notice) = stash_save_completion(Err(ClientError::Rejected {
+            message: "Wait for file uploads before stashing this prompt".into(),
+            detail: None,
+        })) else {
+            panic!("an unfinished upload should prevent stashing");
+        };
+        assert_eq!(notice.variant, crate::ui::toast::Variant::Error);
+        assert_eq!(
+            notice.title.resolve().to_string(),
+            "Wait for file uploads before stashing this prompt"
+        );
+    }
+
+    #[test]
     fn an_unanswered_question_still_takes_options_and_digits() {
         let client = t3_client::thread_views::composer::questions_service::PendingUserInputView {
             request_id: t3_contracts::base_schemas::RuntimeRequestId("request".into()),

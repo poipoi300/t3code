@@ -356,6 +356,7 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
         });
     let stash_race_controls = (props.attachment_mode.as_deref() == Some("stash-race")).then(|| {
         let server = server.clone();
+        let fake = server.platform().fake;
         let held = stored(None);
         let stash_key = t3_client::thread_views::composer::stash_service::storage_key();
         view()
@@ -378,6 +379,31 @@ fn ComposerFixture(props: FixtureProps) -> impl IntoElement {
                     })
                     .child(text("Release stash storage read")),
             )
+            .child({
+                let fake = fake.clone();
+                let held_tx = stored(None);
+                view()
+                    .child(
+                        nsh_base::button()
+                            .test_id("hold-transaction")
+                            .on_press(move || {
+                                held_tx.replace(Some(fake.defer_transaction()));
+                            })
+                            .child(text("Hold next transaction")),
+                    )
+                    .child(
+                        nsh_base::button()
+                            .test_id("release-transaction")
+                            .on_press(move || {
+                                held_tx
+                                    .replace(None)
+                                    .expect("held")
+                                    .send(())
+                                    .expect("waiting");
+                            })
+                            .child(text("Release transaction")),
+                    )
+            })
     });
     let question_controls = question_updates.map(|updates| {
         let pending = updates.clone();
@@ -1240,4 +1266,40 @@ fn stash_shortcut_opens_the_empty_drawer_during_a_pending_question() {
     app.wait_for("role:button[Close stash]")
         .expect("the empty drawer opens");
     assert!(app.screen().shows("Which scope should change?"));
+}
+
+#[test]
+fn typing_during_a_stash_commit_keeps_the_edit_and_moves_the_image() {
+    let image = picked_file(
+        "parked.gif",
+        "image/gif",
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec(),
+    );
+    let mut app = review_picker(Some("stash-race"), vec![image]);
+    let preview = "role:button[Preview parked.gif]";
+    let busy = "role:button[Updating stash…]";
+    let saved = "role:button[Stashed prompts: 1. Open stash.]";
+    app.wait_for(preview).expect("image mounted");
+    app.type_text("id:composer-editor", "Parked").unwrap();
+    app.wait_for(r#"Client draft "Parked""#).unwrap();
+    app.press("id:hold-transaction").unwrap();
+    press_stash_shortcut(&mut app);
+    app.wait_for(busy).expect("stash transaction in progress");
+    app.type_text("id:composer-editor", " edited").unwrap();
+    app.wait_for(r#"Client draft "Parked edited""#).unwrap();
+    assert!(app.screen().matches(preview).unwrap());
+    app.press("id:release-transaction").unwrap();
+    app.wait_for(saved).expect("stash committed");
+    app.wait_for_gone(preview, Duration::from_secs(5))
+        .expect("captured image moved");
+    assert_eq!(
+        app.screen()
+            .input_text("id:composer-editor")
+            .expect("editor text"),
+        Some("Parked edited")
+    );
+    assert!(!app.screen().matches("id:toast-close").unwrap());
+    app.press(saved).unwrap();
+    app.wait_for("role:button[Restore stashed prompt: Parked]")
+        .expect("entry captured the original prompt");
 }
