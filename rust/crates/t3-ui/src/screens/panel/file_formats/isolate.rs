@@ -170,6 +170,12 @@ impl Helper {
         Some(launcher.clone().slots(self.pdf_slots.clone()))
     }
 
+    /// Whether `message` (from [`open_pdf`]) says no PDF can be previewed here: a refusal, which
+    /// trying again does not change, rather than a failure of this file.
+    pub(super) fn pdf_refused(message: &str) -> bool {
+        message == PDF_NEEDS_HELPER
+    }
+
     /// Why no PDF can be previewed here, where that is known before the file is fetched.
     pub(super) fn pdf_refusal(&self) -> Option<&'static str> {
         #[cfg(not(target_arch = "wasm32"))]

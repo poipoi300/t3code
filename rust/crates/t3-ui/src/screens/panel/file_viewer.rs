@@ -83,6 +83,7 @@ pub trait FileViewerService {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PreviewAsset {
     pub viewer: FileViewerRuntime,
     pub environment: EnvironmentId,
@@ -753,7 +754,10 @@ fn file_surface(props: SurfaceProps) -> impl IntoElement {
                 if kinds.pdf {
                     let resource = preview::workspace_asset_resource(AssetKind::MediaFile, &thread_id, false, &cwd, &absolute);
                     let asset = asset(resource, mutation.get());
-                    return Some(untracked(|| file_formats::pdf_preview(asset, name).into_element()));
+                    // FilePreviewPanel's `documentKey`, without the revision: a new revision opens
+                    // where the reader was, as TS's mounted document carries its view over.
+                    let position = format!("{}:media-file:{}:{}", environment.0, thread_id.0, absolute);
+                    return Some(untracked(|| file_formats::pdf_preview(asset, name, Some(position)).into_element()));
                 }
                 if render_browser_file.get() {
                     return None;
@@ -1529,9 +1533,10 @@ fn count_label(count: usize, one: &str, many: &str) -> String {
     )
 }
 
-/// FileSurfaceFailure with its Try again.
-fn file_surface_failure(message: String, retry: Rc<dyn Fn()>) -> impl IntoElement {
+/// FileSurfaceFailure with its Try again (`role="alert"`).
+pub(super) fn file_surface_failure(message: String, retry: Rc<dyn Fn()>) -> impl IntoElement {
     view()
+        .role(AccessibilityRole::Alert)
         .app_class(tw("flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-xs leading-relaxed"))
         .child(text(message).app_class(tw("text-destructive")))
         .child(button(
@@ -1950,6 +1955,8 @@ fn attachment_preview_content(
         size_bytes,
         ..
     } = attachment;
+    // AttachmentFilePreview's `documentKey` for a sent PDF.
+    let position = format!("{}:{}", environment.0, id);
     let asset = PreviewAsset {
         viewer,
         environment,
@@ -1972,7 +1979,7 @@ fn attachment_preview_content(
         }
         Some(AttachmentPreview::Font) => file_formats::font_preview(asset).into_element(),
         Some(AttachmentPreview::Pdf) => {
-            file_formats::pdf_preview(asset, name.clone()).into_element()
+            file_formats::pdf_preview(asset, name.clone(), Some(position)).into_element()
         }
         Some(AttachmentPreview::Office(office)) => match file_formats::OfficeKind::of(office) {
             Some(kind) => file_formats::office_preview(asset, kind).into_element(),

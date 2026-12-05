@@ -91,6 +91,32 @@ pub fn pdf_page_scroll_top(offsets: &[f64], index: usize) -> f64 {
     (offsets.get(index).copied().unwrap_or(PDF_PAGE_GAP) - PDF_PAGE_GAP).max(0.0)
 }
 
+/// TS `pdfRestoredScrollTop`: where a remembered view puts the top of the scroll: its page's top
+/// plus its offset into that page, scaled from the width it was saved at (`saved_width`) and kept
+/// inside the page. A page past the last is the last; an offset that is no number is the page's
+/// top.
+pub fn pdf_restored_scroll_top(
+    ratios: &[f64],
+    width: f64,
+    page: usize,
+    offset: f64,
+    saved_width: Option<f64>,
+) -> f64 {
+    let Some(last) = ratios.len().checked_sub(1) else {
+        return 0.0;
+    };
+    let page = page.min(last);
+    let offsets = pdf_page_offsets(ratios, width);
+    let scaled = offset * width / saved_width.unwrap_or(width);
+    // Rust's `min` would drop a NaN where TS's keeps it: neither scrolls anywhere sensible.
+    let into = if scaled.is_finite() {
+        scaled.min((width * ratios[page] - 1.0).max(0.0)).max(0.0)
+    } else {
+        0.0
+    };
+    offsets[page] - PDF_PAGE_GAP + into
+}
+
 /// TS `pdfFindIncludes`: case-insensitive, each whitespace run one space, and a hyphen that ends a
 /// line between letters dropped, as pdf.js's own find does.
 pub fn pdf_find_includes(text: &str, query: &str) -> bool {
@@ -218,5 +244,34 @@ mod tests {
         assert!(!pdf_find_includes("anything", "   "));
         assert!(!pdf_find_includes("anything", ""));
         assert!(!pdf_find_includes("revenue", "profit"));
+    }
+
+    #[test]
+    fn a_remembered_view_returns_to_its_page_at_any_width() {
+        let ratios = [1.5, 2.0, 1.0];
+        // Saved at 100 wide, 30 into the second page; shown at 200 wide.
+        let offsets = pdf_page_offsets(&ratios, 200.0);
+        assert_eq!(
+            pdf_restored_scroll_top(&ratios, 200.0, 1, 30.0, Some(100.0)),
+            offsets[1] - PDF_PAGE_GAP + 60.0
+        );
+        // Never past the page's own end, nor past the last page.
+        assert_eq!(
+            pdf_restored_scroll_top(&ratios, 200.0, 1, 1e9, Some(100.0)),
+            offsets[1] - PDF_PAGE_GAP + 399.0
+        );
+        assert_eq!(
+            pdf_restored_scroll_top(&ratios, 200.0, 99, 0.0, None),
+            offsets[2] - PDF_PAGE_GAP
+        );
+        // A width of zero or an offset that is no number lands on the page's top.
+        for (offset, saved) in [(10.0, Some(0.0)), (f64::NAN, None), (-5.0, None)] {
+            assert_eq!(
+                pdf_restored_scroll_top(&ratios, 200.0, 2, offset, saved),
+                offsets[2] - PDF_PAGE_GAP,
+                "{offset} {saved:?}"
+            );
+        }
+        assert_eq!(pdf_restored_scroll_top(&[], 200.0, 3, 10.0, None), 0.0);
     }
 }

@@ -144,3 +144,27 @@ fn unmeasured_pages_take_the_first_pages_shape() {
     );
     assert_eq!(known_ratios(&[Some(0.5), None, Some(2.0)]), [0.5, 0.5, 2.0]);
 }
+
+#[test]
+fn the_fifty_most_recently_viewed_files_are_remembered() {
+    let position = |page| PdfPosition {
+        page,
+        offset: 0.0,
+        zoom: None,
+        left: 0.0,
+        width: 600.0,
+        page_width: 612.0,
+        ratios: vec![1.0; 60],
+    };
+    for page in 0..MAX_POSITIONS {
+        remember_position(&format!("file {page}"), position(page));
+    }
+    // Viewing the oldest again makes it the newest, so the second oldest goes first.
+    remember_position("file 0", position(7));
+    remember_position("file new", position(1));
+    assert_eq!(remembered_position("file 0").map(|p| p.page), Some(7));
+    assert_eq!(remembered_position("file 1"), None);
+    assert_eq!(remembered_position("file 2").map(|p| p.page), Some(2));
+    assert_eq!(remembered_position("file new").map(|p| p.page), Some(1));
+    assert_eq!(POSITIONS.with_borrow(Vec::len), MAX_POSITIONS);
+}

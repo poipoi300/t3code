@@ -332,11 +332,143 @@ fn damaged_documents_say_why() {
     app.wait_for("text:/This file is damaged, encrypted, or not a valid Office document./")
         .expect("docx reason");
     drop(app);
+    // TS PdfViewer: a document that does not open is a failure with Try again.
     let mut app = start_root(DESKTOP, Root::of::<DamagedPdfCase>());
-    app.wait_for("text:No preview for this file")
-        .expect("pdf fallback");
     app.wait_for("text:/Unable to open PDF./")
         .expect("pdf reason");
+    app.wait_for("role:alert").expect("announced");
+    app.wait_for("role:button[Try again]").expect("retry");
+}
+
+/// A file whose first read fails and whose next reads succeed.
+#[component]
+fn FlakyPdfCase() -> impl IntoElement {
+    let mut setup = asset_case("pages.pdf", PDF.to_vec());
+    let reads = Rc::new(std::cell::Cell::new(0));
+    setup.viewer.asset_loader = Some(Rc::new(move |_| {
+        reads.set(reads.get() + 1);
+        let first = reads.get() == 1;
+        async move {
+            if first {
+                Err(AssetReadError::Unavailable)
+            } else {
+                Ok(PDF.to_vec())
+            }
+        }
+        .boxed_local()
+    }));
+    isolated(setup)
+}
+
+#[test]
+fn a_pdf_that_failed_to_load_reads_it_again_on_try_again() {
+    let mut app = start_root(DESKTOP, Root::of::<FlakyPdfCase>());
+    app.wait_for("text:The file could not be loaded.")
+        .expect("failure");
+    app.press("role:button[Try again]").expect("retry");
+    app.wait_for("text:1 / 2 pages")
+        .expect("opened on the second read");
+    app.wait_for("role:image[Page 1]").expect("drawn");
+}
+
+/// A minimal PDF of `boxes.len()` pages, each with that media box, its offsets in the xref.
+fn pdf_with_pages(boxes: &[&str]) -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            (0..boxes.len())
+                .map(|page| format!("{} 0 R", page + 3))
+                .collect::<Vec<_>>()
+                .join(" "),
+            boxes.len()
+        ),
+    ];
+    for media_box in boxes {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] >>"
+        ));
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    out
+}
+
+/// A PDF whose second page has a shape no page can be drawn at.
+#[component]
+fn BadPagePdfCase() -> impl IntoElement {
+    isolated(asset_case(
+        "sliver.pdf",
+        pdf_with_pages(&["0 0 612 792", "0 0 100000 0.001"]),
+    ))
+}
+
+#[test]
+fn a_page_that_cannot_render_replaces_the_viewer_with_try_again() {
+    let mut app = start_root(DESKTOP, Root::of::<BadPagePdfCase>());
+    app.wait_for("text:This PDF page could not render.")
+        .expect("the page's failure, for the whole viewer");
+    assert_eq!(app.screen().count("role:image[Page 1]").expect("images"), 0);
+    assert!(!app.screen().shows("1 / 2 pages"), "no viewer behind it");
+    app.press("role:button[Try again]").expect("retry");
+    // The same file fails the same way, after opening anew.
+    app.wait_for("text:This PDF page could not render.")
+        .expect("fails again");
+}
+
+/// The Files panel's PDF, closed and opened again by the reader.
+#[component]
+fn ReopenedPdfCase() -> impl IntoElement {
+    let shown = signal(true);
+    view()
+        .flex_1()
+        .child(t3_ui::ui::button::button(
+            t3_ui::ui::button::ButtonContent::Label("Toggle".into()),
+            t3_ui::ui::button::ButtonVariant::Ghost,
+            t3_ui::ui::button::ButtonSize::Xs,
+            || false,
+            move || shown.update(|shown| *shown = !*shown),
+        ))
+        .child(when(shown, || {
+            isolated(asset_case("pages.pdf", PDF.to_vec()))
+        }))
+}
+
+#[test]
+fn a_reopened_pdf_returns_to_the_page_and_zoom_it_was_left_at() {
+    let mut app = start_root(DESKTOP, Root::of::<ReopenedPdfCase>());
+    app.wait_for("role:image[Page 1]").expect("first page");
+    app.press("role:button[Zoom out]").expect("zoom out");
+    app.scroll("id:pdf-pages", px(2000.0)).expect("scroll down");
+    app.wait_for("text:2 / 2 pages").expect("second page");
+    let zoom = zoom_label(&app);
+    assert_ne!(zoom, "Fit width");
+    app.press("role:button[Toggle]").expect("close");
+    app.wait_until("closed", std::time::Duration::from_secs(5), |screen| {
+        !screen.shows("2 / 2 pages")
+    })
+    .expect("closed");
+    app.press("role:button[Toggle]").expect("open again");
+    app.wait_for("role:image[Page 2]").expect("drawn again");
+    app.wait_for("text:2 / 2 pages")
+        .expect("back on the second page without scrolling");
+    assert_eq!(zoom_label(&app), zoom, "the zoom too");
 }
 
 #[test]
