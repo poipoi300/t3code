@@ -592,9 +592,32 @@ pub fn describe_capsule(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerOutcome {
     Updated,
-    /// The update was handed to the server, which restarts on its own.
-    Started,
+    /// The update did not run: it was interrupted (`isAtomCommandInterrupted`), as when the
+    /// client shuts down or the session that would send it is replaced.
+    Skipped,
     Failed(String),
+}
+
+/// A retried server whose update was skipped (`retryFailedUpdateRunServers`).
+pub const NOT_STARTED: &str = "Could not start the update";
+
+impl ServerOutcome {
+    /// How the server's machine settles (`settleUpdateRunMachine`): the failure it shows and
+    /// whether its server counts as updated. The run (`updateServers`) leaves every server that
+    /// did not fail done; a retry (`retryFailedUpdateRunServers`) only one that updated, and
+    /// shows [`NOT_STARTED`] for one that was skipped.
+    pub fn settlement(
+        &self,
+        provider_failure: Option<String>,
+        retry: bool,
+    ) -> (Option<String>, bool) {
+        match self {
+            ServerOutcome::Failed(message) => (Some(message.clone()), false),
+            ServerOutcome::Updated => (provider_failure, true),
+            ServerOutcome::Skipped if retry => (Some(NOT_STARTED.to_owned()), false),
+            ServerOutcome::Skipped => (provider_failure, true),
+        }
+    }
 }
 
 /// How one provider update ended.
@@ -1151,6 +1174,38 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_update_settles_as_the_web_does() {
+        let provider = || Some("alpha · Codex: denied".to_owned());
+        // The run (`updateServers`): anything but a failure leaves the server done.
+        assert_eq!(
+            ServerOutcome::Skipped.settlement(provider(), false),
+            (provider(), true)
+        );
+        assert_eq!(ServerOutcome::Updated.settlement(None, false), (None, true));
+        assert_eq!(
+            ServerOutcome::Failed("Connection lost.".into()).settlement(provider(), false),
+            (Some("Connection lost.".into()), false)
+        );
+        // Retry (`retryFailedUpdateRunServers`): only an update is done; a skipped one could
+        // not start.
+        assert_eq!(
+            ServerOutcome::Skipped.settlement(provider(), true),
+            (Some(NOT_STARTED.to_owned()), false)
+        );
+        assert_eq!(
+            ServerOutcome::Updated.settlement(provider(), true),
+            (provider(), true)
+        );
+        assert_eq!(
+            ServerOutcome::Failed("Connection lost.".into()).settlement(None, true),
+            (Some("Connection lost.".into()), false)
+        );
+        // The result counts a skipped server neither as updated nor as failed.
+        let report = collect_report(None, &[], &[("gamma".into(), ServerOutcome::Skipped)], &[]);
+        assert_eq!((report.updated_servers, report.failures.len()), (0, 0));
+    }
+
+    #[test]
     fn the_report_lists_failures_after_what_updated() {
         let report = collect_report(
             None,
@@ -1161,7 +1216,7 @@ mod tests {
                     "beta".into(),
                     ServerOutcome::Failed("Connection lost.".into()),
                 ),
-                ("gamma".into(), ServerOutcome::Started),
+                ("gamma".into(), ServerOutcome::Skipped),
             ],
             &[
                 ProviderOutcome::Updated,

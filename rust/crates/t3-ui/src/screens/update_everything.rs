@@ -41,10 +41,11 @@ use t3_client::{
         release_notes::release_notes,
         update_everything::{
             AppUpdate, Capsule, CapsuleAction, CapsuleLabel, CapsuleTone, Description, LocalState,
-            Machine, MachineStatus, Plan, ProviderMachine, ProviderOutcome, ReportLine, Run,
-            RunMachine, RunPhase, RunReport, RunResult, ServerOutcome, ServerTarget, SkipReason,
-            Skipped, UpdatedParts, collect_report, collect_server_update_targets, describe,
-            describe_capsule, format_elapsed, machine_status, report_toast, run_machines,
+            Machine, MachineStatus, NOT_STARTED, Plan, ProviderMachine, ProviderOutcome,
+            ReportLine, Run, RunMachine, RunPhase, RunReport, RunResult, ServerOutcome,
+            ServerTarget, SkipReason, Skipped, UpdatedParts, collect_report,
+            collect_server_update_targets, describe, describe_capsule, format_elapsed,
+            machine_status, report_toast, run_machines,
         },
     },
 };
@@ -307,7 +308,7 @@ async fn update_server<P: Platform + Clone + 'static>(
     };
     match client.start_server_update(prepared).await {
         Ok(_) => ServerOutcome::Updated,
-        Err(ClientError::Cancelled) => ServerOutcome::Started,
+        Err(ClientError::Cancelled) => ServerOutcome::Skipped,
         Err(error) => ServerOutcome::Failed(error_message(client, &target.environment, &error)),
     }
 }
@@ -541,15 +542,12 @@ async fn run_everything<P: Platform + Clone + 'static>(
             let provider_failure = provider_failures.get(&server.environment).cloned();
             async move {
                 let outcome = update_server(&client, server).await;
-                let failure = match &outcome {
-                    ServerOutcome::Failed(message) => Some(message.clone()),
-                    _ => provider_failure.clone(),
-                };
+                let (failure, updated) = outcome.settlement(provider_failure.clone(), false);
                 update_run(|run| {
                     run.settle(
                         &server.environment,
                         failure,
-                        !matches!(outcome, ServerOutcome::Failed(_)),
+                        updated,
                         Some(provider_failure),
                     )
                 });
@@ -640,11 +638,11 @@ fn retry_failed<P: Platform + Clone + 'static>(client: &ClientRuntime<P>, tasks:
         let client = client.clone();
         tasks.spawn(async move {
             let outcome = update_server(&client, &server).await;
-            let (failure, updated) = match outcome {
-                ServerOutcome::Failed(message) => (Some(message), false),
-                ServerOutcome::Updated => (provider_failure, true),
-                ServerOutcome::Started => (Some(t("Could not start the update")), false),
-            };
+            let (failure, updated) = outcome.settlement(provider_failure, true);
+            let failure = failure.map(|failure| match failure == NOT_STARTED {
+                true => t(NOT_STARTED),
+                false => failure,
+            });
             update_run(|run| run.settle(&server.environment, failure, updated, None));
         });
     }
