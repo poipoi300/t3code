@@ -46,9 +46,10 @@ fn an_action_reads_the_asset_first_then_only_inline_or_web_sources() {
         media_read(&source(Some("HTTPS://a.example/a.png"), None)),
         Ok(MediaRead::Web("HTTPS://a.example/a.png".into()))
     );
+    let ipv6 = "http://[::1]:8080/a.png?by=@reader";
     assert_eq!(
-        media_read(&source(Some("//cdn.example/a.png"), None)),
-        Ok(MediaRead::Web("https://cdn.example/a.png".into()))
+        media_read(&source(Some(ipv6), None)),
+        Ok(MediaRead::Web(ipv6.into()))
     );
     // Whatever else a page or reply names is never read.
     for hostile in [
@@ -66,6 +67,50 @@ fn an_action_reads_the_asset_first_then_only_inline_or_web_sources() {
         );
     }
     assert_eq!(media_read(&source(None, None)), Err(UNAVAILABLE));
+}
+
+const NON_WEB_MEDIA_URLS: &[&str] = &[
+    "///etc/passwd",
+    "//cdn.example/a.png",
+    "https:///etc/passwd",
+    "https:/a.example/a.png",
+    "https:a.example/a.png",
+    r"https://\a.example/a.png",
+    "https://",
+    "https://?a.example",
+    "https://user:pass@a.example/a.png",
+    "https://user@a.example/a.png",
+    "https://:pass@a.example/a.png",
+    "https://@a.example/a.png",
+];
+
+#[test]
+fn media_actions_require_an_explicit_web_address_without_userinfo() {
+    let accepted: Vec<_> = NON_WEB_MEDIA_URLS
+        .iter()
+        .filter(|src| media_read(&source(Some(src), None)) != Err(UNAVAILABLE))
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid media sources: {accepted:?}"
+    );
+}
+
+#[test]
+fn invalid_web_media_addresses_never_reach_the_platform() {
+    let mut sent = Vec::new();
+    for &url in NON_WEB_MEDIA_URLS {
+        let platform = FakePlatform::default();
+        platform.push_http(answer(200, Some("image/png"), b"png"));
+        let result = block_on(web_media_bytes(&platform, url, 10));
+        if result != Err(UNAVAILABLE.to_owned()) || !platform.http_requests().is_empty() {
+            sent.push((url, result, platform.http_requests().len()));
+        }
+    }
+    assert!(
+        sent.is_empty(),
+        "unexpected web reads (source, result, requests): {sent:?}"
+    );
 }
 
 #[test]

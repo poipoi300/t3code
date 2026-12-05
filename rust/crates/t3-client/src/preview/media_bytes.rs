@@ -31,7 +31,7 @@ pub enum MediaRead {
     Asset(MediaAsset),
     /// A `data:` URL, decoded here (TS: desktop `connect-src` omits `data:`).
     Inline(String),
-    /// An `http` or `https` address (a protocol-relative one is read over `https`).
+    /// An absolute `http` or `https` address without userinfo.
     Web(String),
 }
 
@@ -42,16 +42,34 @@ pub fn media_read(source: &MediaSource) -> Result<MediaRead, &'static str> {
         return Ok(MediaRead::Asset(asset.clone()));
     }
     let src = source.src.as_deref().ok_or(UNAVAILABLE)?;
-    let scheme = src.get(..8).unwrap_or(src).to_ascii_lowercase();
-    if scheme.starts_with("data:") {
+    if src
+        .get(..5)
+        .is_some_and(|start| start.eq_ignore_ascii_case("data:"))
+    {
         Ok(MediaRead::Inline(src.to_owned()))
-    } else if scheme.starts_with("http://") || scheme.starts_with("https://") {
-        Ok(MediaRead::Web(src.to_owned()))
-    } else if src.starts_with("//") {
-        Ok(MediaRead::Web(format!("https:{src}")))
     } else {
-        Err(UNAVAILABLE)
+        parse_web_media_url(src).ok_or(UNAVAILABLE)?;
+        Ok(MediaRead::Web(src.to_owned()))
     }
+}
+
+fn parse_web_media_url(raw: &str) -> Option<url::Url> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    // URL parsing repairs missing authorities and discards empty userinfo.
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 /// TS `readDataUrlBlob`, bounded by `limit` decoded bytes: base64 (after its escapes are
@@ -100,10 +118,7 @@ pub async fn web_media_bytes(
     url: &str,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let parsed = url::Url::parse(url).map_err(|_| UNAVAILABLE.to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(UNAVAILABLE.to_owned());
-    }
+    let parsed = parse_web_media_url(url).ok_or(UNAVAILABLE)?;
     let response = platform
         .http(HttpRequest {
             method: "GET".into(),
