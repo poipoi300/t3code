@@ -19,9 +19,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const RUN_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+real_root=$(CDPATH= cd "$CLEANUP_TEST_ROOT" && pwd -P)
 if [ "${1-}" = -C ]; then
     case "$2" in
-        "$CLEANUP_TEST_ROOT"/*/repo|"$CLEANUP_TEST_ROOT"/*/worktrees/*)
+        "$CLEANUP_TEST_ROOT"/*/repo|"$CLEANUP_TEST_ROOT"/*/worktrees/*|"$real_root"/*/repo|"$real_root"/*/worktrees/*)
             printf '%s|%s|%s|%s|%s\n' "$2" "${GIT_DIR-}" "${GIT_WORK_TREE-}" "${GIT_COMMON_DIR-}" "$*" >> "$CLEANUP_TEST_ROOT/git.log"
             ;;
     esac
@@ -30,7 +31,7 @@ fi
 # for `release`. Calls from other checkouts and later calls run at once.
 if [ -p "$CLEANUP_TEST_ROOT/release" ]; then
     case "$PWD $*" in
-        *"$CLEANUP_TEST_ROOT"/held-checkpoint/*)
+        *"$CLEANUP_TEST_ROOT"/held-checkpoint/*|*"$real_root"/held-checkpoint/*)
             if mkdir "$CLEANUP_TEST_ROOT/held" 2>/dev/null; then
                 printf '%s\n' "$*" > "$CLEANUP_TEST_ROOT/entered"
                 read -r _ < "$CLEANUP_TEST_ROOT/release"
@@ -283,6 +284,7 @@ async fn native_cleanup_waits_for_live_git_and_uses_pinned_commands() {
     };
     let home = root.join("worker");
     let (repo, tree) = worktree(&home);
+    let canonical_tree = tree.canonicalize().unwrap();
     let (local, mut domains, shutdown) = domains(&home).await;
     deleted_worktree(&home, &repo, &tree);
     let cleanup = domains.get::<CleanupAdapter>().unwrap();
@@ -323,7 +325,8 @@ exec /usr/bin/git "$@" <&3 >&3
     let kept = serde_json::to_value(kept).unwrap();
     assert!(
         kept["entries"].as_array().unwrap().iter().any(|entry| {
-            entry["path"] == tree.to_str().unwrap() && entry["reason"] == "Workspace is busy"
+            entry["path"] == canonical_tree.to_str().unwrap()
+                && entry["reason"] == "Workspace is busy"
         }),
         "{kept}"
     );
@@ -350,7 +353,13 @@ fn assert_pinned(trace: &str) {
     for line in trace.lines() {
         let [cwd, directory, worktree, common, command] =
             line.splitn(5, '|').collect::<Vec<_>>().try_into().unwrap();
-        assert_eq!(cwd, worktree, "{line}");
+        if cwd != worktree {
+            assert_eq!(
+                Path::new(cwd).canonicalize().unwrap(),
+                Path::new(worktree),
+                "{line}"
+            );
+        }
         assert!(
             Path::new(directory).is_absolute() && Path::new(common).is_absolute(),
             "{line}"
@@ -515,6 +524,7 @@ async fn native_cleanup_waits_for_a_live_checkpoint_backend_worker() {
     };
     let home = root.join("held-checkpoint");
     let (repo, tree) = worktree(&home);
+    let canonical_tree = tree.canonicalize().unwrap();
     let (local, mut domains, shutdown) = domains(&home).await;
     deleted_worktree(&home, &repo, &tree);
     let cleanup = domains.get::<CleanupAdapter>().unwrap();
@@ -543,7 +553,8 @@ async fn native_cleanup_waits_for_a_live_checkpoint_backend_worker() {
     let kept = serde_json::to_value(cleanup.run().await.unwrap()).unwrap();
     assert!(
         kept["entries"].as_array().unwrap().iter().any(|entry| {
-            entry["path"] == tree.to_str().unwrap() && entry["reason"] == "Workspace is busy"
+            entry["path"] == canonical_tree.to_str().unwrap()
+                && entry["reason"] == "Workspace is busy"
         }),
         "cleanup did not wait for the checkpoint backend's Git worker: {kept}"
     );
@@ -665,6 +676,7 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
     };
     let home = root.join("terminal-job");
     let (repo, tree) = worktree(&home);
+    let canonical_tree = tree.canonicalize().unwrap();
     // The job's log is ignored, so only the process check stands between it and `--force`.
     fs::write(tree.join(".gitignore"), "*.log\n").unwrap();
     git(&tree, &["add", ".gitignore"]);
@@ -732,7 +744,7 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|entry| entry["path"] == tree.to_str().unwrap())
+                .find(|entry| entry["path"] == canonical_tree.to_str().unwrap())
                 .cloned();
             let terminal_open = entry.as_ref().is_some_and(|entry| {
                 entry["reason"]
@@ -752,7 +764,7 @@ async fn native_cleanup_keeps_a_checkout_while_a_terminal_job_still_uses_it() {
         "cleanup removed a checkout a background job still runs in: {verdict:?}"
     );
     // A client reads the process's name; the pid and the path stay in the server's log.
-    let verdict = verdict.unwrap();
+    let verdict = verdict.expect("cleanup did not report the occupied checkout");
     assert_eq!(
         verdict["reason"],
         "A running process is using the checkout: job.sh"

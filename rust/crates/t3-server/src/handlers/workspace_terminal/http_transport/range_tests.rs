@@ -268,6 +268,7 @@ async fn a_range_answer_holds_its_bytes_and_no_more() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.log");
     std::fs::write(&path, vec![b'a'; 3 * 1024 * 1024]).unwrap();
+    let path = t3_workspace::paths::canonicalize(path).unwrap();
     for (range, length) in [
         ("bytes=0-0", 1),
         ("bytes=1048576-2097151", 1_048_576),

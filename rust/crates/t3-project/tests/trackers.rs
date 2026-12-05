@@ -301,6 +301,12 @@ async fn staged_clone_cleanup_preserves_published_and_replacement_contents() {
         format!("file://{source}")
     };
     input.remote_url = Some(Some(remote.into()));
+    // The server authorizes and resolves the destination before it calls this backend.
+    input.destination_path.0 = t3_workspace::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("clone")
+        .to_string_lossy()
+        .into_owned();
     let prepared = backend.prepare(&input).await.unwrap();
     let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = progress.clone();

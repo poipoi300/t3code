@@ -833,12 +833,16 @@ async fn removing_a_checkout_never_prunes_other_worktree_registrations() {
         &["worktree", "add", "-b", "stale", stale.to_str().unwrap()],
     )
     .await;
+    let stale = dunce::canonicalize(stale).unwrap();
     std::fs::remove_dir_all(&stale).unwrap();
     let report = service.run_now().await.unwrap();
     assert!(!path.exists(), "{report:?}");
     let listed = git_text(&root, &["worktree", "list", "--porcelain"]).await;
     assert!(
-        listed.contains(stale.to_str().unwrap()),
+        listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|path| Path::new(path) == stale),
         "cleanup pruned another registration: {listed}"
     );
 }
@@ -991,6 +995,7 @@ async fn eligibility_fetch_runs_no_auto_maintenance_that_prunes_other_registrati
         &["worktree", "add", "-b", "stale", stale.to_str().unwrap()],
     )
     .await;
+    let stale = dunce::canonicalize(stale).unwrap();
     std::fs::remove_dir_all(&stale).unwrap();
     for (key, value) in [
         ("gc.auto", "1"),
@@ -1009,7 +1014,10 @@ async fn eligibility_fetch_runs_no_auto_maintenance_that_prunes_other_registrati
     assert!(path.exists(), "{report:?}");
     let listed = git_text(&repo, &["worktree", "list", "--porcelain"]).await;
     assert!(
-        listed.contains(stale.to_str().unwrap()),
+        listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|path| Path::new(path) == stale),
         "a kept checkout still changed another registration: {listed}"
     );
 }
@@ -1433,11 +1441,15 @@ async fn pull_request_cleanup_requires_the_merged_record_for_the_exact_unintegra
         base_ref: "main".into(),
         head_sha: head,
     });
+    let canonical_path = dunce::canonicalize(&path).unwrap();
     let report = service.run_now().await.unwrap();
     assert!(!path.exists(), "{report:?}");
     assert_eq!(report.counts.removed, WireNumber::Finite(1.into()));
     assert!(h.pr_lookups.load(Ordering::SeqCst) >= 3);
-    assert_eq!(h.pr_path.lock().await.as_deref(), Some(path.as_path()));
+    assert_eq!(
+        h.pr_path.lock().await.as_deref(),
+        Some(canonical_path.as_path())
+    );
 }
 
 #[tokio::test]
@@ -2367,7 +2379,7 @@ case " $* " in
   *) label=other ;;
 esac
 echo "start $label" >> {trace}
-if [ "$label" = filter-config ] && [ "$dir" = {trigger} ] && [ -e {armed} ]; then
+if [ "$label" = filter-config ] && [ "$dir" -ef {trigger} ] && [ -e {armed} ]; then
   rm {armed}
   echo swap >> {trace}
   mv {path} {aside} && mkdir {path} && {replacement_files}

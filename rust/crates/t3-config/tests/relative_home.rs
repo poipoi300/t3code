@@ -16,16 +16,23 @@ fn relative_and_absolute_worktree_homes_override_shared_home() {
     std::fs::create_dir_all(root.join("src/nested")).unwrap();
     std::fs::write(root.join(".git"), "gitdir: ../main/.git/worktrees/test\n").unwrap();
     std::env::set_current_dir(&root).unwrap();
-    for cwd in [
-        Path::new("src/nested"),
-        Path::new("./src/nested"),
-        Path::new("."),
-        Path::new(""),
-        &root.join("src/nested"),
-        Path::new("src/../src/nested"),
+    let relative_home = std::env::current_dir().unwrap().join(".t3");
+    let absolute_home = root.join(".t3");
+    for (cwd, expected) in [
+        (Path::new("src/nested"), &relative_home),
+        (Path::new("./src/nested"), &relative_home),
+        (Path::new("."), &relative_home),
+        (Path::new(""), &relative_home),
+        (&root.join("src/nested"), &absolute_home),
+        (Path::new("src/../src/nested"), &relative_home),
     ] {
         let detected = resolve_worktree_home(cwd);
-        assert_eq!(detected, Some(root.join(".t3")), "{}", cwd.display());
+        assert_eq!(
+            detected.as_deref(),
+            Some(expected.as_path()),
+            "{}",
+            cwd.display()
+        );
         assert_eq!(
             resolve_dev_home(
                 None,
@@ -35,7 +42,7 @@ fn relative_and_absolute_worktree_homes_override_shared_home() {
                 &root
             )
             .0,
-            root.join(".t3")
+            *expected
         );
     }
 }
