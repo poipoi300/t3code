@@ -14,7 +14,7 @@ use futures::{FutureExt, StreamExt, future::LocalBoxFuture, lock::Mutex, stream:
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
@@ -65,6 +65,7 @@ pub struct ComposerDraftService<P: Platform> {
     document: Rc<RefCell<Value>>,
     baseline: RefCell<SavedDraftDocument>,
     baseline_live: RefCell<Value>,
+    locally_saved_drafts: RefCell<BTreeSet<String>>,
     views: RefCell<BTreeMap<String, ObservedDraft>>,
     revisions: RefCell<BTreeMap<String, u64>>,
     editor_targets: RefCell<BTreeMap<ThreadKey, EditorTarget>>,
@@ -156,6 +157,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             document: Rc::new(RefCell::new(baseline.state().clone())),
             baseline_live: RefCell::new(baseline.state().clone()),
             baseline: RefCell::new(baseline),
+            locally_saved_drafts: RefCell::default(),
             views: RefCell::default(),
             revisions: RefCell::default(),
             editor_targets: RefCell::default(),
@@ -465,6 +467,36 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             .cloned()
     }
 
+    fn replace_saved_baseline(
+        &self,
+        saved: SavedDraftDocument,
+        live: Value,
+        local_write: Option<&SavedDraftDocument>,
+    ) {
+        let mut baseline = self.baseline.borrow_mut();
+        let previous = &baseline.state()["draftsByThreadKey"];
+        let next = &saved.state()["draftsByThreadKey"];
+        let mut locally_saved = self.locally_saved_drafts.borrow_mut();
+        locally_saved.retain(|id| previous.get(id) == next.get(id));
+        if let Some(local) = local_write {
+            let projected = &local.state()["draftsByThreadKey"];
+            // The flush replaces only locally changed rows. Readback may include a later
+            // write from another window, so also verify that our projected row survived.
+            locally_saved.extend(
+                live["draftsByThreadKey"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|drafts| drafts.keys())
+                    .filter(|id| {
+                        previous.get(*id) != next.get(*id) && projected.get(*id) == next.get(*id)
+                    })
+                    .cloned(),
+            );
+        }
+        *self.baseline_live.borrow_mut() = live;
+        *baseline = saved;
+    }
+
     /// Stage removal of the saved draft content in the same transaction as the stash.
     /// Hold the draft writer through the commit and in-memory edit so a local flush cannot
     /// put the old draft back. The storage condition covers writes from other windows.
@@ -473,7 +505,8 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
     pub(super) async fn prepare_stash_cleanup(
         &self,
         id: &str,
-        expected_draft: Option<&Value>,
+        expected_draft: &mut Option<Value>,
+        first_capture: Option<&Value>,
     ) -> Result<
         (
             futures::lock::MutexGuard<'_, ()>,
@@ -496,7 +529,15 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             .unwrap_or_else(empty)
             .migrate_web(&now)?;
         let saved = stored.state()["draftsByThreadKey"].get(id);
-        if saved != expected_draft {
+        // A local flush can save the captured edit while the stash is waiting. Only the
+        // first attempt may advance the expectation, and only to a row this window saved.
+        if first_capture.is_some_and(|capture| {
+            self.locally_saved_drafts.borrow().contains(id)
+                && self.baseline_live.borrow()["draftsByThreadKey"].get(id) == Some(capture)
+        }) {
+            *expected_draft = self.saved_stash_draft(id);
+        }
+        if saved != expected_draft.as_ref() {
             return Err(ClientError::Cancelled);
         }
 
@@ -560,6 +601,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         replace_stash_draft_row(&mut state, id, saved);
         let next = self.baseline.borrow().replace_current_web_state(state)?;
         *self.baseline.borrow_mut() = next;
+        self.locally_saved_drafts.borrow_mut().remove(id);
         replace_stash_draft_row(&mut self.baseline_live.borrow_mut(), id, live);
         Ok(())
     }
@@ -607,8 +649,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 &self.document.borrow(),
                 &self.baseline_live.borrow(),
             )?;
-            *self.baseline_live.borrow_mut() = hydrated;
-            *self.baseline.borrow_mut() = saved;
+            self.replace_saved_baseline(saved, hydrated, None);
             self.replace_document(merged);
             self.loaded.set(true);
             *self.error.borrow_mut() = None;
@@ -713,8 +754,7 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
                 .then(|| self.platform.monotonic_ms().saturating_add(300)),
         );
         self.replace_document(merged);
-        *self.baseline_live.borrow_mut() = hydrated;
-        *self.baseline.borrow_mut() = saved;
+        self.replace_saved_baseline(saved, hydrated, Some(&stored));
         *self.error.borrow_mut() = None;
         self.changes.notify();
         Ok(written)

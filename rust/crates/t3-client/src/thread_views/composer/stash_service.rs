@@ -348,6 +348,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let drafts = this.runtime.composer_drafts();
             let captured = drafts.view_key(&key);
             let raw = drafts.document().borrow()["draftsByThreadKey"][&key].clone();
+            let mut expected_draft = drafts.saved_stash_draft(&key);
             let images = raw["images"].as_array().map_or(&[][..], Vec::as_slice);
             let files = raw["files"].as_array().map_or(&[][..], Vec::as_slice);
             let mut prompt = captured.prompt.js_trim().to_owned();
@@ -427,15 +428,13 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                     .map_or(&[][..], Vec::as_slice),
             )
             .await;
-            // A reload between attempts can advance the draft baseline while keeping this edit.
-            let expected_draft = drafts.saved_stash_draft(&key);
             let mut retry = true;
             let mut revision = captured.revision;
             let (stash, outcome, draft_writer, cleanup, mut before_write) =
                 loop {
                     let stored = read(&this.platform).await?;
                     let (draft_writer, mut transaction, cleanup) = drafts
-                        .prepare_stash_cleanup(&key, expected_draft.as_ref())
+                        .prepare_stash_cleanup(&key, &mut expected_draft, retry.then_some(&raw))
                         .await?;
                     if !this.snapshot().can_stash || this.key()? != key {
                         return Err(ClientError::Cancelled);
