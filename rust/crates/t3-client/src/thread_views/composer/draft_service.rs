@@ -585,8 +585,10 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
         StashCleanup(saved): StashCleanup,
         cleared_capture: &Value,
     ) -> Result<(), ClientError> {
+        // The atomic cleanup clears the row without pruning its new-thread session.
+        let keep_session = BTreeSet::from([id.to_owned()]);
         let projected = web_drafts::normalize_state(
-            &web_drafts::partialize_state(cleared_capture, &Default::default()),
+            &web_drafts::partialize_state(cleared_capture, &keep_session),
             &crate::time::iso_from_epoch_ms(self.platform.now_epoch_ms()),
             false,
         );
