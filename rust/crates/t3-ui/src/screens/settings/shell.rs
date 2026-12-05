@@ -771,7 +771,14 @@ pub fn app_route_modal(
     let close = location.into();
     // NSH's modal layer replaces Base UI's portal, viewport and focus handling; Esc and the
     // backdrop close it. Its native layer owns the window-controls inset (title_bar()).
-    crate::ui::dialog::modal_layer()
+    let backdrop = view()
+        .test_id("dialog-backdrop")
+        .accessible(false)
+        .on_press(move || close.close())
+        .app_class(tw(
+            "fixed inset-0 z-50 bg-background/60 dark:bg-background/64 backdrop-blur-[4px]",
+        ));
+    crate::ui::dialog::modal_layer_with_backdrop(backdrop)
         .role(AccessibilityRole::Dialog)
         .label(label)
         .animation(if reduce_motion() {
@@ -783,13 +790,6 @@ pub fn app_route_modal(
         .close_on_backdrop_press(true)
         .on_cancel(move || close.close())
         .app_class(tw("w-full h-full"))
-        .child(
-            view()
-                .test_id("dialog-backdrop")
-                .accessible(false)
-                .on_press(move || close.close())
-                .app_class(tw("fixed inset-0 z-50 bg-background/60 dark:bg-background/64 backdrop-blur-[4px]")),
-        )
         .child(
             view()
                 .pointer_events(PointerEvents::BoxNone)

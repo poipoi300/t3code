@@ -624,6 +624,22 @@ fn usage_footer_returns_to_its_origin_and_keyboard_opens_usage() {
     }
 }
 
+#[test]
+fn usage_backdrop_is_not_a_tab_stop() {
+    for key in ["tab", "shift+tab"] {
+        let mut app = headless(Root::of::<EntryFixture>(), DESKTOP);
+        app.wait_for("text:/new").expect("origin mounted");
+        app.press("role:button[Usage]").expect("footer entry");
+        app.wait_for("text:/usage").expect("usage opens");
+        app.press_key(key).expect("move focus");
+        app.press_key("Return").expect("activate");
+        assert!(
+            app.screen().shows("/usage"),
+            "{key} + Return dismissed Usage"
+        );
+    }
+}
+
 #[component]
 fn EntryFixture() -> impl IntoElement {
     use t3_ui::{

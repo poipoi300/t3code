@@ -472,12 +472,11 @@ fn transition(motion: Motion, open: bool, offset: f32, backdrop: bool) -> Animat
     Animation::parallel(tracks)
 }
 
-/// Lets a caller set the popup's focusability, listeners, and content. The modal layer
-/// stays mounted through its exit animation, like RetainedWhileClosed.
+/// Lets a caller set the popup's listeners and content, and enable programmatic focus.
 pub(crate) fn dialog_popup_with_surface(
     state: DialogState,
     options: PopupOptions,
-    render: impl Fn(nsh_core::element::View) -> nsh_core::element::View + 'static,
+    render: impl Fn(nsh_core::element::View, Signal<bool>) -> nsh_core::element::View + 'static,
 ) -> impl IntoElement {
     let mounted = signal(false);
     let generation = stored(0u64);
@@ -575,7 +574,10 @@ pub(crate) fn dialog_popup_with_surface(
             ancestors.0.push(state.nested);
             provide_context(ancestors);
             let popup_ref = options.popup_ref.unwrap_or_else(element_ref);
+            let popup_focusable = signal(false);
             let popup = popup_surface(state, options, popup_ref)
+                .focusable(popup_focusable)
+                .on_blur(move || popup_focusable.set(false))
                 .bind_opacity(
                     &popup_motion
                         .value(MotionChannel::Opacity)
@@ -583,8 +585,8 @@ pub(crate) fn dialog_popup_with_surface(
                 )
                 .bind_scale(&popup_motion.value(MotionChannel::Scale))
                 .bind_translate_y(&popup_motion.value(MotionChannel::TranslateY));
-            let popup =
-                render(popup).child((options.show_close_button && !state.alert).then(|| {
+            let popup = render(popup, popup_focusable).child(
+                (options.show_close_button && !state.alert).then(|| {
                     view()
                         .app_class(tw("absolute end-2 top-2"))
                         .child(dialog_close(
@@ -597,12 +599,17 @@ pub(crate) fn dialog_popup_with_surface(
                             ButtonSize::Icon,
                             || false,
                         ))
-                }));
+                }),
+            );
             let backdrop = backdrop_surface(state, options.variant).bind_motion(&backdrop_motion);
-            dialog_portal(
+            dialog_portal_with_popup_focus(
                 state,
                 options,
-                popup_ref,
+                move || {
+                    // NSH requires a Tab stop for programmatic view focus.
+                    popup_focusable.set(true);
+                    popup_ref.focus();
+                },
                 backdrop,
                 dialog_viewport(options, popup),
             )
@@ -615,11 +622,7 @@ pub fn dialog_popup<M: 'static, E: IntoChild<M> + 'static>(
     options: PopupOptions,
     children: impl Fn() -> E + 'static,
 ) -> impl IntoElement {
-    dialog_popup_with_surface(state, options, move |popup| {
-        popup
-            .focusable(move || state.touch.get() || pointer() == Pointer::Coarse)
-            .child(children())
-    })
+    dialog_popup_with_surface(state, options, move |popup, _| popup.child(children()))
 }
 
 /// Port of alert-dialog.tsx AlertDialogPopup.
@@ -664,10 +667,33 @@ pub(crate) fn modal_layer() -> nsh_core::element::Modal {
     nsh_base::dialog()
 }
 
+/// Installs a custom backdrop before the modal content and keeps it out of Tab order.
+pub(crate) fn modal_layer_with_backdrop(
+    backdrop: nsh_core::element::View,
+) -> nsh_core::element::Modal {
+    modal_layer().child(backdrop.focusable(false))
+}
+
 pub fn dialog_portal(
     state: DialogState,
     options: PopupOptions,
     popup_ref: ElementRef,
+    backdrop: impl IntoElement,
+    viewport: impl IntoElement,
+) -> impl IntoElement {
+    dialog_portal_with_popup_focus(
+        state,
+        options,
+        move || popup_ref.focus(),
+        backdrop,
+        viewport,
+    )
+}
+
+fn dialog_portal_with_popup_focus(
+    state: DialogState,
+    options: PopupOptions,
+    focus_popup: impl Fn() + 'static,
     backdrop: impl IntoElement,
     viewport: impl IntoElement,
 ) -> impl IntoElement {
@@ -687,7 +713,7 @@ pub fn dialog_portal(
             if let Some(target) = options.initial_focus {
                 target.focus();
             } else if state.touch.get_untracked() || pointer() == Pointer::Coarse {
-                popup_ref.focus();
+                focus_popup();
             } else if let Some(target) = state.actions.with(|actions| {
                 actions
                     .iter()

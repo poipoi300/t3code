@@ -163,14 +163,13 @@ fn modal(body: AnyElement, can_close: impl Fn() -> bool + Copy + 'static) -> Any
     let backdrop = view()
         .app_class(tw("absolute inset-0 bg-background/60"))
         .on_press(close);
-    crate::ui::dialog::modal_layer()
+    crate::ui::dialog::modal_layer_with_backdrop(backdrop)
         .role(AccessibilityRole::Dialog)
         .label(t("Usage"))
         .close_on_escape(true)
         .close_on_backdrop_press(true)
         .on_cancel(close)
         .app_class(tw("w-full h-full"))
-        .child(backdrop)
         .child(frame)
         .into_element()
 }

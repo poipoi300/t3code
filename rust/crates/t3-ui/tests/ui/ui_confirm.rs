@@ -53,6 +53,10 @@ fn Flow() -> impl IntoElement {
     theme::install(&ThemeChoice::default());
     let answers = signal(Vec::<bool>::new());
     let mounted = signal(true);
+    let host = element_ref();
+    let host_has_focus_within = signal(false);
+    host.on_focus_in(move || host_has_focus_within.set(true));
+    host.on_focus_out(move || host_has_focus_within.set(false));
     on_key("ctrl+l", move |_| t3_ui::i18n::set_language("fr", &[]));
     on_key("ctrl+h", move |_| {
         mounted.update(|mounted| *mounted = !*mounted)
@@ -91,7 +95,14 @@ fn Flow() -> impl IntoElement {
             );
         }))
         .child(text(move || format!("answers {:?}", answers.get())))
-        .child(when(mounted, || untracked(confirm_dialog_host)))
+        .child(
+            view()
+                .element_ref(&host)
+                .child(text(move || {
+                    format!("confirmation focus within {}", host_has_focus_within.get())
+                }))
+                .child(when(mounted, || untracked(confirm_dialog_host))),
+        )
 }
 
 fn gone(app: &mut Headless) {
@@ -217,13 +228,15 @@ fn coarse_pointer_focuses_the_popup_and_explicit_controls_still_answer() {
     app.press("role:button[Focus confirm]")
         .expect("request with focus opt-in");
     app.wait_for("Continue?").expect("modal");
-    // A Tab round trip should return to the initially focused popup.
-    app.press_key("tab").expect("move from the popup to Cancel");
-    app.press_key("shift+tab").expect("return to the popup");
+    assert!(app.screen().shows("confirmation focus within true"));
     app.press_key("enter").expect("send Enter to the popup");
     assert!(app.screen().shows("answers []"));
     assert_eq!(app.screen().count("role:alertdialog[Continue?]"), Ok(1));
-    app.press("role:button[Confirm]").expect("explicit confirm");
+
+    app.press_key("tab").expect("move from the popup to Cancel");
+    app.press_key("shift+tab")
+        .expect("wrap from Cancel to Confirm");
+    app.press_key("enter").expect("activate Confirm");
     app.wait_for("answers [true]").expect("answered");
     gone(&mut app);
 }

@@ -170,6 +170,10 @@ fn fresh_data_dir() -> std::path::PathBuf {
 }
 
 pub fn start(window: (f32, f32), page: SettingsPage) -> Headless {
+    start_with_os(window, page, nsh_core::platform::Environment::default().os)
+}
+
+fn start_with_os(window: (f32, f32), page: SettingsPage, os: nsh_core::platform::Os) -> Headless {
     let index = SettingsPage::ALL
         .iter()
         .position(|p| *p == page)
@@ -181,6 +185,7 @@ pub fn start(window: (f32, f32), page: SettingsPage) -> Headless {
         data_dir: Some(fresh_data_dir()),
         ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps { page: index }))
     };
+    config.environment.os = os;
     config.environment.idiom = if window == PHONE {
         nsh_core::platform::Idiom::Phone
     } else {
@@ -249,6 +254,19 @@ fn close_returns_to_the_page_that_opened_settings() {
     app.wait_for("Follow-ups").expect("chat page");
     app.press("role:button[Close]").expect("close");
     app.wait_for("Route Home").expect("back to the origin");
+}
+
+#[test]
+fn settings_backdrop_is_not_a_tab_stop() {
+    let mut app = start_with_os(DESKTOP, SettingsPage::Chat, nsh_core::platform::Os::Linux);
+    app.wait_for("Follow-ups").expect("chat page");
+    app.press_key("tab").expect("move focus");
+    app.press_key("Return").expect("activate");
+    assert!(
+        !app.screen().shows("Route Home"),
+        "Tab + Return dismissed Settings"
+    );
+    assert_eq!(app.screen().count("role:dialog[Settings]"), Ok(1));
 }
 
 /// What the connected harness's environment answers.

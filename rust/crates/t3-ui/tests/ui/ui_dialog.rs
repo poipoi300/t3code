@@ -364,6 +364,10 @@ fn action_focus_flow(cancel_initial_focus: bool) -> impl IntoElement {
     let accepted = signal(0);
     let replaced = signal(false);
     let cancel = element_ref();
+    let popup = element_ref();
+    let popup_has_focus_within = signal(false);
+    popup.on_focus_in(move || popup_has_focus_within.set(true));
+    popup.on_focus_out(move || popup_has_focus_within.set(false));
     on_key("ctrl+d", move |_| disabled.set(true));
     dialog(open, move |state| {
         view()
@@ -381,6 +385,7 @@ fn action_focus_flow(cancel_initial_focus: bool) -> impl IntoElement {
                 state,
                 PopupOptions {
                     initial_focus: cancel_initial_focus.then_some(cancel),
+                    popup_ref: Some(popup),
                     ..PopupOptions::default()
                 },
                 move || {
@@ -430,6 +435,10 @@ fn action_focus_flow(cancel_initial_focus: bool) -> impl IntoElement {
                         )
                         .into_element(),
                         text(move || format!("retries {}", accepted.get())).into_element(),
+                        text(move || {
+                            format!("popup focus within {}", popup_has_focus_within.get())
+                        })
+                        .into_element(),
                         nsh_base::button()
                             .accessibility_label(Some(SharedString::from(t("Replace content"))))
                             .on_press(move || replaced.set(true))
@@ -830,12 +839,36 @@ fn coarse_pointer_focuses_the_popup_instead_of_activating_an_action() {
     .expect("set pointer");
     app.press("role:button[Open action]").expect("open");
     app.wait_for("Retry import?").expect("popup");
-    // A Tab round trip should return to the initially focused popup.
-    app.press_key("tab").expect("move from the popup to Cancel");
-    app.press_key("shift+tab").expect("return to the popup");
+    assert!(app.screen().shows("popup focus within true"));
     app.press_key("enter").expect("send Enter to the popup");
     assert_eq!(app.screen().count("role:dialog[Retry import?]"), Ok(1));
     assert!(app.screen().shows("retries 0"));
+
+    app.press_key("tab").expect("move from the popup to Cancel");
+    app.press_key("shift+tab")
+        .expect("wrap from Cancel to Close");
+    app.press_key("enter").expect("activate Close");
+    app.wait_for("action closed").expect("Close received focus");
+}
+
+#[test]
+fn coarse_pointer_tab_wrap_skips_the_backdrop() {
+    let mut app = start::<Flow>(PHONE);
+    app.set_environment("coarse pointer", |env| {
+        env.idiom = nsh_core::platform::Idiom::Phone
+    })
+    .expect("set pointer");
+    app.press("role:button[Open retry]").expect("open");
+    app.wait_for("Import failed").expect("popup");
+    for destination in ["Enable retry", "Cancel", "Close", "Enable retry"] {
+        app.press_key("tab").expect(destination);
+    }
+    app.press_key("enter").expect("activate Enable retry");
+    assert!(
+        app.screen().shows("dialog open"),
+        "Tab reached the backdrop"
+    );
+    assert_eq!(app.screen().enabled("role:button[Try again]"), Ok(true));
 }
 
 #[test]

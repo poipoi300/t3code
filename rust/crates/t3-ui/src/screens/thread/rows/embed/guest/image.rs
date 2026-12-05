@@ -73,8 +73,7 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
                 popup_ref: Some(popup_ref),
                 ..Default::default()
             },
-            move |popup| {
-                let popup_focusable = signal(false);
+            move |popup, popup_focusable| {
                 let restore_popup_focus = move || {
                     // NSH requires a Tab stop for programmatic view focus.
                     popup_focusable.set(true);
@@ -83,8 +82,6 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
                 let zoom = ZoomHandle::default();
                 let pan = zoom.clone();
                 popup
-                    .focusable(popup_focusable)
-                    .on_blur(move || popup_focusable.set(false))
                     .on_key_down(move |event: &nsh_core::KeyEvent| {
                         let Some(count) = request.with_untracked(|request| {
                             request.as_ref().map(|request| request.images.len())
