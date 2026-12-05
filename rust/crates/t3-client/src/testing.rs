@@ -135,6 +135,7 @@ struct FakeInner {
     write_count: Cell<u64>,
     next_transaction: RefCell<Option<oneshot::Receiver<()>>>,
     fail_removal_in: RefCell<Option<String>>,
+    fail_transaction_in: RefCell<Option<String>>,
     /// The record whose next read fails.
     fail_read: RefCell<Option<String>>,
     /// Reads and listings of the secure store.
@@ -163,6 +164,13 @@ impl FakePlatform {
     /// Fail the next transaction that removes a record in this namespace.
     pub fn fail_next_removal(&self, namespace: &str) {
         self.inner.fail_removal_in.replace(Some(namespace.into()));
+    }
+
+    /// Fail the next transaction that writes to this namespace.
+    pub fn fail_next_transaction_in(&self, namespace: &str) {
+        self.inner
+            .fail_transaction_in
+            .replace(Some(namespace.into()));
     }
 
     /// Fail the next read of the record `record` (in any namespace).
@@ -370,6 +378,16 @@ impl Storage for FakePlatform {
             let wait = self.inner.next_transaction.borrow_mut().take();
             if let Some(wait) = wait {
                 wait.await.map_err(|_| PlatformError::Cancelled)?;
+            }
+            let mut fail_transaction_in = self.inner.fail_transaction_in.borrow_mut();
+            if fail_transaction_in.as_ref().is_some_and(|namespace| {
+                transaction
+                    .ordinary
+                    .iter()
+                    .any(|write| &write.key.namespace == namespace)
+            }) {
+                fail_transaction_in.take();
+                return Err(PlatformError::Storage("fixture transaction failed".into()));
             }
             let mut fail_removal_in = self.inner.fail_removal_in.borrow_mut();
             if fail_removal_in.as_ref().is_some_and(|namespace| {

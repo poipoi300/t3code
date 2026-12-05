@@ -2,7 +2,9 @@
 use super::{send::Changes, web_drafts, web_models};
 use crate::{
     ClientError,
-    platform::{Platform, PlatformEvent, StorageArea},
+    platform::{
+        Platform, PlatformEvent, StorageArea, StorageCondition, StorageTransaction, StorageWrite,
+    },
     thread_views::drafts::{
         DraftFormat, SavedDraftDocument, WebDraftPersistence, merge_web_states, storage_key,
     },
@@ -443,6 +445,62 @@ impl<P: Platform + 'static> ComposerDraftService<P> {
             web_models::clear_content(document, id);
             Ok(())
         })
+    }
+
+    /// Stage removal of the saved draft content in the same transaction as the stash.
+    /// Hold the draft writer through the commit and in-memory edit so a local flush cannot
+    /// put the old draft back. The storage condition covers writes from other windows.
+    pub(super) async fn prepare_stash_cleanup(
+        &self,
+        id: &str,
+    ) -> Result<(futures::lock::MutexGuard<'_, ()>, StorageTransaction), ClientError> {
+        let guard = self.writing.lock().await;
+        let key = storage_key(DraftFormat::Web);
+        let expected = self
+            .platform
+            .get(StorageArea::Ordinary, key.clone())
+            .await?;
+        let stored = expected
+            .as_deref()
+            .map(SavedDraftDocument::decode_web)
+            .transpose()?
+            .unwrap_or_else(empty)
+            .migrate_web(&crate::time::iso_from_epoch_ms(
+                self.platform.now_epoch_ms(),
+            ))?;
+        let saved = stored.state()["draftsByThreadKey"].get(id);
+        if saved != self.baseline.borrow().state()["draftsByThreadKey"].get(id) {
+            return Err(ClientError::Cancelled);
+        }
+
+        let mut transaction = StorageTransaction {
+            conditions: vec![StorageCondition {
+                area: StorageArea::Ordinary,
+                key: key.clone(),
+                expected,
+            }],
+            ..Default::default()
+        };
+        if saved.is_some() {
+            let mut state = stored.state().clone();
+            web_models::clear_content(&mut state, id);
+            if let Some(draft) = state["draftsByThreadKey"]
+                .get_mut(id)
+                .and_then(Value::as_object_mut)
+            {
+                for field in ["images", "persistedAttachments", "nonPersistedImageIds"] {
+                    draft.remove(field);
+                }
+                draft.insert("attachments".into(), json!([]));
+                draft.insert("cursor".into(), json!(0));
+            }
+            let cleared = stored.replace_current_web_state(state)?;
+            transaction.ordinary.push(StorageWrite {
+                key,
+                value: Some(cleared.encode_web_record()?),
+            });
+        }
+        Ok((guard, transaction))
     }
 
     pub async fn load(&self) -> Result<(), ClientError> {

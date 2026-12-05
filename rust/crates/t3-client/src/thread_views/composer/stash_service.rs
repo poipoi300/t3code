@@ -114,7 +114,7 @@ async fn persist(
     platform: &dyn Platform,
     stored: &Stored,
     entries: &[Entry],
-    mut image_writes: Vec<StorageWrite>,
+    mut transaction: StorageTransaction,
 ) -> Result<(), ClientError> {
     let mut raw = stored.raw.clone();
     let encoded: Value = serde_json::from_str(&stash::encode(entries)?)?;
@@ -128,65 +128,44 @@ async fn persist(
         raw,
     ))?;
     // Apply the entry and its image changes together, including removal on eviction.
-    image_writes.extend(
+    transaction.ordinary.extend(
         stored
             .entries
             .iter()
             .filter(|prior| !entries.iter().any(|entry| entry.id == prior.id))
             .flat_map(stash_images::removals),
     );
-    image_writes.push(StorageWrite {
+    transaction.ordinary.push(StorageWrite {
         key: storage_key(),
         value: Some(bytes),
     });
-    if !platform
-        .transaction(StorageTransaction {
-            conditions: vec![StorageCondition {
-                area: StorageArea::Ordinary,
-                key: storage_key(),
-                expected: stored.expected.clone(),
-            }],
-            ordinary: image_writes,
-            secure: vec![],
-        })
-        .await?
-    {
+    transaction.conditions.push(StorageCondition {
+        area: StorageArea::Ordinary,
+        key: storage_key(),
+        expected: stored.expected.clone(),
+    });
+    if !platform.transaction(transaction).await? {
         return Err(ClientError::Cancelled);
     }
     Ok(())
 }
-/// The transaction commits a snapshot. Consume its content while keeping edits that
-/// arrived during the write, including attachments and changes to existing context records.
+/// Consume captured attachments. A prompt edited during the write retains its text and
+/// context; for an unchanged prompt, clear the captured context along with the text.
 fn clear_stashed_content(document: &mut Value, key: &str, captured: &Value) {
-    use super::{web_context::Kind, web_drafts::kind_context_id};
-    use crate::view_logic::context_references::collect_references;
+    use super::web_context::Kind;
 
     let mut live = web_models::draft(document, key);
-    // The prompt is edited as one value. A changed prompt stays intact apart from
-    // references to the attachments and records that moved into the stash.
-    let prompt = if live["prompt"] == captured["prompt"] {
-        ""
-    } else {
-        live["prompt"].as_str().unwrap_or_default()
-    }
-    .to_owned();
-    let mut removed_context_ids = BTreeSet::new();
-    if live["replyTo"] == captured["replyTo"] {
-        live["replyTo"] = Value::Null;
-    }
     let captured_items = |field: &str| captured[field].as_array().into_iter().flatten();
-    for (field, kind, metadata) in [
+    for (field, metadata) in [
         (
             "images",
-            "image",
             &["persistedAttachments", "nonPersistedImageIds"][..],
         ),
-        ("files", "file", &[]),
+        ("files", &[]),
     ] {
         let ids: BTreeSet<_> = captured_items(field)
             .filter_map(|attachment| attachment["id"].as_str())
             .collect();
-        removed_context_ids.extend(ids.iter().map(|id| kind_context_id(kind, id)));
         for field in std::iter::once(field).chain(metadata.iter().copied()) {
             if let Some(items) = live.get_mut(field).and_then(Value::as_array_mut) {
                 items.retain(|item| {
@@ -196,36 +175,25 @@ fn clear_stashed_content(document: &mut Value, key: &str, captured: &Value) {
             }
         }
     }
-    for kind in [
-        Kind::Terminal,
-        Kind::Preview,
-        Kind::Review,
-        Kind::Thread,
-        Kind::Environment,
-    ] {
-        let field = kind.field();
-        if let Some(items) = live.get_mut(field).and_then(Value::as_array_mut) {
-            items.retain(|item| {
-                let removed = captured_items(field).any(|prior| prior == item);
-                if removed {
-                    removed_context_ids.insert(kind.id(item));
-                }
-                !removed
-            });
+    if live["prompt"] == captured["prompt"] {
+        live["prompt"] = json!("");
+        live["cursor"] = json!(0);
+        if live["replyTo"] == captured["replyTo"] {
+            live["replyTo"] = Value::Null;
+        }
+        for kind in [
+            Kind::Terminal,
+            Kind::Preview,
+            Kind::Review,
+            Kind::Thread,
+            Kind::Environment,
+        ] {
+            let field = kind.field();
+            if let Some(items) = live.get_mut(field).and_then(Value::as_array_mut) {
+                items.retain(|item| !captured_items(field).any(|prior| prior == item));
+            }
         }
     }
-    let mut remaining_prompt = String::new();
-    let mut start = 0;
-    for reference in collect_references(&prompt) {
-        if removed_context_ids.contains(reference.context_id) {
-            remaining_prompt.push_str(&prompt[start..reference.start]);
-            start = reference.end;
-        }
-    }
-    remaining_prompt.push_str(&prompt[start..]);
-    let cursor = live["cursor"].as_u64().unwrap_or_default();
-    live["cursor"] = json!(cursor.min(remaining_prompt.encode_utf16().count() as u64));
-    live["prompt"] = json!(remaining_prompt);
     web_models::save(document, key, live);
 }
 
@@ -461,64 +429,64 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             .await;
             let mut retry = true;
             let mut revision = captured.revision;
-            let (stash, outcome) = loop {
-                let stored = read(&this.platform).await?;
-                if !this.snapshot().can_stash || this.key()? != key {
-                    return Err(ClientError::Cancelled);
-                }
-                // Encoding and reading storage may both yield while the user edits the draft.
-                if drafts.view_key(&key).revision != revision {
-                    return Err(ClientError::Cancelled);
-                }
-                let mut stash = Stash {
-                    entries: stored.entries.clone(),
-                };
-                let mut failure = None;
-                let outcome = stash
-                    .stash(
-                        entry.clone(),
-                        Some(&stored.entries),
-                        async |entries| match persist(
-                            &this.platform,
-                            &stored,
-                            entries,
-                            image_writes.clone(),
-                        )
-                        .await
-                        {
-                            Ok(()) => WriteOutcome {
-                                written: true,
-                                durable: true,
-                            },
-                            Err(error) => {
-                                failure = Some(error);
-                                WriteOutcome::default()
-                            }
-                        },
-                    )
-                    .await;
-                match failure {
-                    Some(ClientError::Cancelled) if retry => {
-                        // Reloading the draft store can advance its revision even when this
-                        // draft's content matches the snapshot we prepared.
-                        if drafts.document().borrow()["draftsByThreadKey"][&key] != raw {
-                            return Err(ClientError::Cancelled);
-                        }
-                        revision = drafts.view_key(&key).revision;
-                        retry = false;
+            let (stash, outcome, draft_writer) =
+                loop {
+                    let stored = read(&this.platform).await?;
+                    let (draft_writer, mut transaction) =
+                        drafts.prepare_stash_cleanup(&key).await?;
+                    if !this.snapshot().can_stash || this.key()? != key {
+                        return Err(ClientError::Cancelled);
                     }
-                    Some(error) => return Err(error),
-                    None => break (stash, outcome),
-                }
-            };
+                    // Encoding and reading storage may both yield while the user edits the draft.
+                    if drafts.view_key(&key).revision != revision {
+                        return Err(ClientError::Cancelled);
+                    }
+                    let mut stash = Stash {
+                        entries: stored.entries.clone(),
+                    };
+                    transaction.ordinary.extend(image_writes.iter().cloned());
+                    let mut failure = None;
+                    let outcome =
+                        stash
+                            .stash(entry.clone(), Some(&stored.entries), async |entries| {
+                                match persist(&this.platform, &stored, entries, transaction).await {
+                                    Ok(()) => WriteOutcome {
+                                        written: true,
+                                        durable: true,
+                                    },
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        WriteOutcome::default()
+                                    }
+                                }
+                            })
+                            .await;
+                    match failure {
+                        Some(ClientError::Cancelled) if retry => {
+                            // Reloading the draft store can advance its revision even when this
+                            // draft's content matches the snapshot we prepared.
+                            if drafts.document().borrow()["draftsByThreadKey"][&key] != raw {
+                                return Err(ClientError::Cancelled);
+                            }
+                            revision = drafts.view_key(&key).revision;
+                            retry = false;
+                        }
+                        Some(error) => return Err(error),
+                        None => break (stash, outcome, draft_writer),
+                    }
+                };
             this.state.publish(stash.entries);
             this.state.revision.set(this.state.revision.get() + 1);
-            drafts.update(|document| {
+            let cleared = drafts.update(|document| {
                 clear_stashed_content(document, &key, &raw);
                 Ok(())
-            })?;
-            drafts.flush().await?;
-            let notices = outcome
+            });
+            drop(draft_writer);
+            let saved = match cleared {
+                Ok(_) => drafts.flush().await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            let mut notices: Vec<_> = outcome
                 .evicted
                 .map(|_| StashNotice {
                     warning: true,
@@ -530,6 +498,15 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
                 })
                 .into_iter()
                 .collect();
+            if saved.is_err() {
+                notices.push(StashNotice {
+                    warning: true,
+                    title: "Prompt stashed, but the composer draft could not be saved".into(),
+                    description: Some(
+                        "Any edits made during stashing may still be unsaved.".into(),
+                    ),
+                });
+            }
             Ok(StashCompletion {
                 notices,
                 menu: StashMenu::Keep,
@@ -626,7 +603,7 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let mut failure = None;
             let (_, durable) = stash
                 .take(&id, Some(&stored.entries), async |entries| {
-                    match persist(&this.platform, &stored, entries, vec![]).await {
+                    match persist(&this.platform, &stored, entries, StorageTransaction::default()).await {
                         Ok(()) => WriteOutcome {
                             written: true,
                             durable: true,
@@ -694,7 +671,14 @@ impl<P: Platform + Clone + 'static> PromptStashSession<P> {
             let mut failure = None;
             stash
                 .take(&id, Some(&stored.entries), async |entries| {
-                    match persist(&this.platform, &stored, entries, vec![]).await {
+                    match persist(
+                        &this.platform,
+                        &stored,
+                        entries,
+                        StorageTransaction::default(),
+                    )
+                    .await
+                    {
                         Ok(()) => WriteOutcome {
                             written: true,
                             durable: true,

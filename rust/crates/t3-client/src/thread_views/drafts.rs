@@ -67,6 +67,15 @@ impl SavedDraftDocument {
     pub fn raw(&self) -> &Value {
         &self.raw
     }
+    pub(super) fn encode_web_record(&self) -> Result<Vec<u8>, ClientError> {
+        Ok(serde_json::to_vec(&crate::persistence::Record::new(
+            "composer-drafts.web",
+            None,
+            "current",
+            9,
+            &self.raw,
+        ))?)
+    }
     pub fn encode(&self) -> Result<Vec<u8>, ClientError> {
         Ok(serde_json::to_vec(&self.raw)?)
     }
@@ -346,13 +355,6 @@ impl WebDraftPersistence {
             local.state().clone()
         };
         let merged = local.replace_current_web_state(state)?;
-        let record = crate::persistence::Record::new(
-            "composer-drafts.web",
-            None,
-            "current",
-            9,
-            merged.raw().clone(),
-        );
         let committed = storage
             .transaction(StorageTransaction {
                 conditions: vec![StorageCondition {
@@ -362,7 +364,7 @@ impl WebDraftPersistence {
                 }],
                 ordinary: vec![StorageWrite {
                     key,
-                    value: Some(serde_json::to_vec(&record)?),
+                    value: Some(merged.encode_web_record()?),
                 }],
                 secure: vec![],
             })

@@ -2321,7 +2321,6 @@ fn a_committed_stash_removes_only_the_content_it_captured() {
     let old_file = "[old.txt](t3-context://v1/file/file_old)";
     let new_file = "[later.txt](t3-context://v1/file/file_later)";
     let parked = format!("{old_chip} {old_file} Window a");
-    let remaining = format!("  {new_chip} {new_file} Window a edited 📝");
     let edited = format!("{old_chip} {old_file} {new_chip} {new_file} Window a edited 📝");
     for (edit_prompt, add_image) in [(false, true), (true, true), (true, false)] {
         let mut h = Harness::new("env");
@@ -2373,8 +2372,8 @@ fn a_committed_stash_removes_only_the_content_it_captured() {
                         .as_array_mut()
                         .unwrap()
                         .push(context("new"));
-                    draft["replyTo"] = reply("new");
                 }
+                document["draftsByThreadKey"]["env:a"]["replyTo"] = reply("new");
                 Ok(())
             })
             .unwrap();
@@ -2409,7 +2408,7 @@ fn a_committed_stash_removes_only_the_content_it_captured() {
         h.settle();
         for drafts in [drafts, reloaded.composer_drafts()] {
             let draft = drafts.view(&thread);
-            assert_eq!(&*draft.prompt, if edit_prompt { &remaining } else { "" });
+            assert_eq!(&*draft.prompt, if edit_prompt { &edited } else { "" });
             assert_eq!(draft.cursor, draft.prompt.encode_utf16().count());
             let document = drafts.document();
             let document = document.borrow();
@@ -2423,19 +2422,181 @@ fn a_committed_stash_removes_only_the_content_it_captured() {
                     .collect();
                 assert_eq!(ids, if add_image { &["later"][..] } else { &[] }, "{field}");
             }
+            assert_eq!(draft["replyTo"]["contextId"], "response_new");
             if edit_prompt {
-                assert_eq!(draft["threadContexts"][0]["contextId"], "thread_new");
-                assert_eq!(draft["threadContexts"].as_array().unwrap().len(), 1);
+                let contexts = draft["threadContexts"].as_array().unwrap();
+                assert_eq!(contexts.len(), 2);
+                for id in ["thread_old", "thread_new"] {
+                    assert!(contexts.iter().any(|record| record["contextId"] == id));
+                }
                 assert_eq!(draft["files"][0]["id"], "later");
                 assert_eq!(draft["files"].as_array().unwrap().len(), 1);
-                assert_eq!(draft["replyTo"]["contextId"], "response_new");
             } else {
-                assert!(draft["replyTo"].is_null());
                 assert!(draft["threadContexts"].as_array().is_none_or(Vec::is_empty));
                 assert!(draft["files"].as_array().is_none_or(Vec::is_empty));
             }
         }
     }
+}
+
+#[test]
+fn a_plain_stash_clears_contexts_and_image_persistence_markers() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+    let mut h = Harness::new("env");
+    let runtime = stash_runtime(&h);
+    let stash = runtime.prompt_stash(ComposerTarget::Thread(window_thread("a")));
+    h.settle();
+    seed_window_draft(&runtime, "a");
+    let drafts = runtime.composer_drafts();
+    drafts
+        .update(|document| {
+            let draft = &mut document["draftsByThreadKey"]["env:a"];
+            draft["terminalContexts"] = json!([{"id":"term","threadId":"a","terminalId":"terminal","terminalLabel":"Terminal","lineStart":1,"lineEnd":2,"text":"first\nsecond\n"}]);
+            draft["previewAnnotations"] = json!([{"id":"shot","pageUrl":"https://example.com","pageTitle":null,"comment":"Fix this","elements":[],"regions":[],"strokes":[],"styleChanges":[],"screenshot":null,"createdAt":"2026-01-01T00:00:00.000Z"}]);
+            draft["runtimeMode"] = json!("full-access");
+            draft["nonPersistedImageIds"] = json!(["a"]);
+            Ok(())
+        })
+        .unwrap();
+    h.run(stash.stash_current()).unwrap();
+    let entries = stash.snapshot().entries;
+    let records: Vec<_> = entries[0].metadata["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["contextId"].clone())
+        .collect();
+    let document = drafts.document();
+    let document = document.borrow();
+    let draft = &document["draftsByThreadKey"]["env:a"];
+    assert_eq!(draft["runtimeMode"], "full-access");
+    assert!(records.contains(&json!("terminal_term")));
+    assert!(records.contains(&json!("preview-annotation_shot")));
+    assert!(
+        draft["nonPersistedImageIds"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(
+        draft["terminalContexts"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "terminal context left in the composer"
+    );
+    assert!(
+        draft["previewAnnotations"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "preview annotation left in the composer"
+    );
+}
+
+#[test]
+fn editing_or_pasting_a_context_chip_during_the_stash_keeps_it_and_the_caret() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+
+    let chip = "[Old](t3-context://v1/thread/thread_old)";
+    let with_chip = format!("Window a see {chip} ok");
+    let typed = format!("{with_chip}, and more📝 tail");
+    let pasted = format!("Window a also {chip}");
+    for (original, edited, tail) in [
+        (with_chip.as_str(), typed.as_str(), " tail"),
+        ("Window a", pasted.as_str(), ""),
+    ] {
+        let mut h = Harness::new("env");
+        let runtime = stash_runtime(&h);
+        let thread = window_thread("a");
+        let stash = runtime.prompt_stash(ComposerTarget::Thread(thread.clone()));
+        h.settle();
+        seed_window_draft(&runtime, "a");
+        let drafts = runtime.composer_drafts();
+        drafts.set_prompt(&thread, original.into(), 0).unwrap();
+        drafts
+            .update(|document| {
+                document["draftsByThreadKey"]["env:a"]["threadContexts"] = json!([
+                    {"version":1,"kind":"thread","contextId":"thread_old","label":"Old",
+                     "title":"Old","threadId":"old","environmentId":"env"}
+                ]);
+                Ok(())
+            })
+            .unwrap();
+        let release = h.platform.fake.defer_transaction();
+        let operation = stash.stash_current();
+        let (finish, mut result) = futures::channel::oneshot::channel();
+        h.spawn(async move { finish.send(operation.await).unwrap() });
+        h.settle();
+        assert!(result.try_recv().unwrap().is_none());
+        let caret = edited.strip_suffix(tail).unwrap().encode_utf16().count();
+        drafts.set_prompt(&thread, edited.into(), caret).unwrap();
+        release.send(()).unwrap();
+        h.settle();
+        result
+            .try_recv()
+            .unwrap()
+            .expect("stash committed")
+            .unwrap();
+
+        assert_eq!(stash.snapshot().entries[0].prompt, original);
+        assert_eq!(stash.snapshot().entries[0].attachments[0].id, "a");
+        let reloaded = stash_runtime(&h);
+        h.settle();
+        for drafts in [drafts, reloaded.composer_drafts()] {
+            let view = drafts.view(&thread);
+            assert_eq!(&*view.prompt, edited);
+            assert_eq!(view.cursor, caret);
+            let document = drafts.document();
+            let doc = document.borrow();
+            let draft = &doc["draftsByThreadKey"]["env:a"];
+            assert_eq!(draft["threadContexts"][0]["contextId"], "thread_old");
+            assert!(draft["images"].as_array().is_none_or(Vec::is_empty));
+        }
+    }
+}
+
+#[test]
+fn stashing_does_not_overwrite_a_newer_saved_draft_from_another_window() {
+    use t3_client::thread_views::composer::target::ComposerTarget;
+
+    let mut h = Harness::new("env");
+    let first = stash_runtime(&h);
+    let thread = window_thread("a");
+    let target = ComposerTarget::Thread(thread.clone());
+    let stash = first.prompt_stash(target.clone());
+    h.settle();
+    seed_window_draft(&first, "a");
+    let first_drafts = first.composer_drafts();
+    let flush = first_drafts.clone();
+    h.run(async move { flush.flush().await }).unwrap();
+    let other = stash_runtime(&h);
+    h.settle();
+
+    let release = h.platform.fake.defer_transaction();
+    let operation = stash.stash_current();
+    let (finish, mut result) = futures::channel::oneshot::channel();
+    h.spawn(async move { finish.send(operation.await).unwrap() });
+    h.settle();
+    assert!(result.try_recv().unwrap().is_none());
+    let other_drafts = other.composer_drafts();
+    other_drafts
+        .set_prompt(&thread, "Other window".into(), 12)
+        .unwrap();
+    h.run(async move { other_drafts.flush().await }).unwrap();
+    release.send(()).unwrap();
+    h.settle();
+    assert!(matches!(
+        result.try_recv().unwrap(),
+        Some(Err(t3_client::ClientError::Cancelled))
+    ));
+    assert_eq!(&*first_drafts.view(&thread).prompt, "Window a");
+    assert!(stash.snapshot().entries.is_empty());
+    assert!(stash_image_keys(&h).is_empty());
+
+    let reloaded = stash_runtime(&h);
+    h.settle();
+    assert_eq!(
+        &*reloaded.composer_drafts().view(&thread).prompt,
+        "Other window"
+    );
 }
 
 #[test]
