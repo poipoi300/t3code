@@ -2056,14 +2056,8 @@ fn open_the_saved_minute(app: &mut Headless) {
     app.press("text:30").expect("focus the minute");
 }
 
-/// Replays what GTK (nsh-platform-linux text_input.rs) sends when the second digit is
-/// typed after the engine reported the first digit but before the engine's corrected
-/// value reached the widget: GTK counts the edit (count 2), drops the engine's value
-/// tagged with count 1 as stale, and reports its own text, which still holds the first
-/// digit as typed. NSH's clock field then compares against its corrected text
-/// (time_field.rs) and saves minute 05 instead of 35.
+/// GTK drops the first correction when the second key has already been typed.
 #[test]
-#[ignore = "NSH clock-field race, ledger follow-up NSH-TIME-1"]
 fn a_second_minute_digit_typed_before_the_correction_lands_keeps_both_digits() {
     let mut app = edit_task(Case::Once);
     open_the_saved_minute(&mut app);
@@ -2071,25 +2065,22 @@ fn a_second_minute_digit_typed_before_the_correction_lands_keeps_both_digits() {
         .screen()
         .id("label:Run time")
         .expect("native clock input");
-    let native_after_first = "01:303".to_owned(); // "01:30" + typed "3", count 1
     app.press_key("3")
         .expect("first digit through the production input path");
     assert_eq!(app.screen().input_text("label:Run time"), Ok(Some("01:03")));
     app.engine().control().dispatch_event(
         field,
         nsh_core::EventKind::ChangeText,
-        nsh_core::EventPayload::Text {
-            text: format!("{native_after_first}5"),
+        nsh_core::EventPayload::TextEdit {
+            previous: "01:303".into(),
+            text: "01:3035".into(),
             count: 2,
         },
     );
-    app.wait_until("settled", nsh_testing::WAIT, |_| true)
-        .expect("settle");
-    let shown = app
-        .screen()
-        .input_text("label:Run time")
-        .map(|t| t.map(str::to_owned));
-    eprintln!("GTK-stale second digit -> field shows {shown:?}");
+    app.wait_until("corrected time", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Run time") == Ok(Some("01:35"))
+    })
+    .expect("both digits reached the clock");
     app.press("role:button[Save task]").expect("save time");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves[0]["schedule"]["runAt"], "2026-11-01T06:35:00.000Z");
@@ -2108,7 +2099,8 @@ fn two_minute_digits_in_one_native_report_set_the_minute() {
     app.engine().control().dispatch_event(
         field,
         nsh_core::EventKind::ChangeText,
-        nsh_core::EventPayload::Text {
+        nsh_core::EventPayload::TextEdit {
+            previous: "01:30".into(),
             text: "01:3035".into(),
             count: 2,
         },
