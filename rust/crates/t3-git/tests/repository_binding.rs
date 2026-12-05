@@ -579,18 +579,27 @@ async fn overlay_copy_up_keeps_binding() -> TestResult {
     std::fs::create_dir(repo.root().join("sub"))?;
     std::fs::create_dir(repo.root().join("fresh"))?;
     let root = repo.temp.path().canonicalize()?;
-    // A linked checkout outside the overlay whose administrative files are read through the
-    // merged view, so an unbound worker sees the lower-layer common directory.
-    let linked = root.join("linked");
-    repo.command(&["worktree", "add", "--detach", &linked.to_string_lossy()])
+    repo.write(".git/info/exclude", "/linked/\n/locked/\n")?;
+    // A linked checkout in the lower layer, with its pointers rewritten to the merged view,
+    // so its `.git` file is copied up and an unbound worker sees the lower-layer common
+    // directory.
+    repo.command(&["worktree", "add", "--detach", "linked"])
         .await?;
     std::fs::write(
-        linked.join(".git"),
+        repo.root().join("linked/.git"),
         format!(
             "gitdir: {}\n",
             root.join("merged/.git/worktrees/linked").display()
         ),
     )?;
+    std::fs::write(
+        repo.root().join(".git/worktrees/linked/gitdir"),
+        format!("{}\n", root.join("merged/linked/.git").display()),
+    )?;
+    // A repository whose `.git` its owner can use but not list or open for reading.
+    let locked_git = repo.root().join("locked/.git");
+    repo.command(&["init", "--quiet", "locked"]).await?;
+    std::fs::set_permissions(&locked_git, std::fs::Permissions::from_mode(0o300))?;
     filetime::set_file_times(
         repo.root().join(".git"),
         filetime::FileTime::from_unix_time(1_600_000_000, 123_456_789),
@@ -629,8 +638,15 @@ fi
 if reason=$(mount_overlay "ro,lowerdir=$root/repo:$root/empty,userxattr" "$root/readonly"); then
     export T3_GIT_TEST_OVERLAY_READONLY=1
 else
-    printf 'Skipping the read-only overlay checks: %s\n' "$reason"
+    printf 'Read-only overlay unavailable: %s\n' "$reason"
 fi
+if command -v setpriv >/dev/null; then
+    # Run the checks without capabilities, so permissions apply as to an ordinary user.
+    # The mounts keep the credentials they were created with.
+    export T3_GIT_TEST_OVERLAY_UNPRIVILEGED=1
+    exec setpriv --bounding-set=-all --inh-caps=-all "$@"
+fi
+printf 'Unprivileged overlay checks unavailable: setpriv not found\n'
 exec "$@"
 "#,
             "overlay-test",
@@ -652,21 +668,25 @@ exec "$@"
         .env("GIT_CONFIG_COUNT", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .output();
+    // Overlayfs creates its private work directory with mode 000, and the locked `.git` is
+    // unreadable in both layers. The namespace has ended, so let TempDir remove them.
+    for path in [
+        root.join("work/work"),
+        locked_git,
+        root.join("upper/locked/.git"),
+    ] {
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
     let output = match output {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return skip("unshare is unavailable");
         }
         result => result?,
     };
-    // Overlayfs creates its private work directory with mode 000. The namespace
-    // has ended, so let TempDir remove this fixture as well.
-    if let Err(error) = std::fs::set_permissions(
-        root.join("work/work"),
-        std::fs::Permissions::from_mode(0o700),
-    ) && error.kind() != ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     // User namespaces can be disabled, limited to zero, or denied by an LSM (for example,
     // Ubuntu's AppArmor restriction fails the uid_map write).
@@ -720,10 +740,30 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     let ctime = |m: &std::fs::Metadata| (m.ctime(), m.ctime_nsec());
 
     // An unbound worker in the linked checkout keys the common directory before copy-up.
-    let linked_worker = t3_git::Git::new(root.join("linked"))
-        .with_worker_fence(&git)
-        .admit_worker()?;
+    let linked = t3_git::Git::new(scope.join("linked"));
+    let linked_worker = linked.clone().with_worker_fence(&git).admit_worker()?;
     assert!(!root.join("upper/.git").exists());
+
+    // Cleanup refuses a record or source without ids before reading, so nothing is copied up.
+    let legacy = t3_git::RepositoryBinding {
+        version: t3_git::REPOSITORY_BINDING_VERSION,
+        top_level: scope.clone(),
+        git_dir: entry.clone(),
+        common_dir: entry.clone(),
+        ids: None,
+    };
+    assert!(refused_as_changed(
+        &git.cleanup_checkout(None, Some(&legacy)).await
+    ));
+    assert!(refused_as_changed(
+        &linked.cleanup_checkout(Some(&legacy), None).await
+    ));
+    for copied in ["upper/.git", "upper/linked"] {
+        assert!(
+            !root.join(copied).exists(),
+            "a refused cleanup copied up {copied}"
+        );
+    }
 
     let mut wrong_destination = t3_git::FileId::directory(&scope)?;
     wrong_destination.inode = wrong_destination.inode.wrapping_add(1);
@@ -779,8 +819,14 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     // Comparing with a recorded identity never writes it: from the cache, from a saved
     // binding, for cleanup, or for a linked checkout that shares its common directory.
     // The first linked cleanup copies up that checkout's own Git directory.
-    let linked = t3_git::Git::new(root.join("linked"));
+    let linked_entry = scope.join("linked/.git");
+    let pointer = std::fs::read(&linked_entry)?;
     linked.cleanup_checkout(Some(&binding), None).await?;
+    assert!(
+        root.join("upper/linked/.git").is_file(),
+        "cleanup did not copy up the linked checkout's .git file"
+    );
+    assert_eq!(std::fs::read(&linked_entry)?, pointer);
     let unchanged = entry.metadata()?;
     assert_eq!(git.bind_repository().await?, Some(binding.clone()));
     t3_git::Git::new(scope.join("sub"))
@@ -788,7 +834,12 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
         .await?;
     git.cleanup_checkout(None, Some(&binding)).await?;
     linked.cleanup_checkout(Some(&binding), None).await?;
-    linked.bind_recreated_worktree(&binding).await?;
+    let recreated = serde_json::to_value(linked.bind_recreated_worktree(&binding).await?)?;
+    let linked_birth = filetime::FileTime::from_system_time(linked_entry.metadata()?.created()?);
+    assert_eq!(
+        recreated["ids"]["git_entry"]["birth_time"],
+        serde_json::json!([linked_birth.unix_seconds(), linked_birth.nanoseconds()])
+    );
     // Only the recorded entries are copied up, not the pointer files a binding watches.
     let linked_admin = root.join("upper/.git/worktrees/linked");
     assert!(linked_admin.is_dir());
@@ -843,6 +894,34 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     }
     assert_old_overlay_binding_refused(&scope, &home, old_without_birth_time)?;
 
+    // A `.git` directory that its owner can use but not read (mode 0300) is still copied up:
+    // the access time is written through the O_PATH descriptor, which needs no read access.
+    if overlay_section(
+        "T3_GIT_TEST_OVERLAY_UNPRIVILEGED",
+        "unprivileged overlay checks",
+    ) {
+        let locked = scope.join("locked");
+        let error = std::fs::File::open(locked.join(".git")).expect_err("unreadable .git");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let binding = t3_git::Git::new(&locked)
+            .bind_repository()
+            .await?
+            .expect("locked repository");
+        let copied = root.join("upper/locked/.git");
+        assert!(copied.is_dir(), "the locked .git was not copied up");
+        assert_eq!(copied.symlink_metadata()?.mode() & 0o7777, 0o300);
+        let birth =
+            filetime::FileTime::from_system_time(locked.join(".git").metadata()?.created()?);
+        let saved = serde_json::to_value(&binding)?;
+        for entry in ["git_entry", "git_dir", "common_dir"] {
+            assert_eq!(
+                saved["ids"][entry]["birth_time"],
+                serde_json::json!([birth.unix_seconds(), birth.nanoseconds()]),
+                "{entry}"
+            );
+        }
+    }
+
     // `vcs.init` records a folder from the lower layer, then creating `.git` in it copies
     // the folder up before the new repository is bound.
     let fresh = scope.join("fresh");
@@ -884,7 +963,7 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     assert!(stdout.contains("child: repository changed"), "{stdout}");
     assert!(!filter_ran.exists(), "the replacement's clean filter ran");
 
-    if std::env::var_os("T3_GIT_TEST_OVERLAY_READONLY").is_none() {
+    if !overlay_section("T3_GIT_TEST_OVERLAY_READONLY", "read-only overlay checks") {
         return Ok(());
     }
     let readonly_scope = root.join("readonly");
@@ -904,6 +983,21 @@ async fn check_overlay_binding(root: &std::path::Path) -> TestResult {
     assert!(stdout.contains("child: bound, capture"), "{stdout}");
     assert_old_overlay_binding_refused(&readonly_scope, &home, saved)?;
     Ok(())
+}
+
+/// Whether an optional part of the overlay test can run. A missing part fails the test when
+/// `T3_GIT_TEST_REQUIRE_OVERLAY` is set.
+#[cfg(target_os = "linux")]
+fn overlay_section(variable: &str, name: &str) -> bool {
+    if std::env::var_os(variable).is_some() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("T3_GIT_TEST_REQUIRE_OVERLAY").is_none(),
+        "{name} are unavailable"
+    );
+    eprintln!("Skipping the {name}");
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1138,6 +1232,19 @@ async fn only_the_recorded_project_can_bind_a_recreated_linked_checkout() -> Tes
         .command(&["worktree", "add", "-b", "recreated", name])
         .await?;
     assert!(checkout.bind_recreated_worktree(&wrong).await.is_err());
+    for earlier in [
+        t3_git::RepositoryBinding {
+            version: 2,
+            ..source.clone()
+        },
+        t3_git::RepositoryBinding {
+            ids: None,
+            ..source.clone()
+        },
+    ] {
+        let result = checkout.bind_recreated_worktree(&earlier).await;
+        assert!(refused_as_changed(&result), "{earlier:?}: {result:?}");
+    }
     assert!(
         checkout.bind_repository().await.is_err(),
         "original identity must stay pinned"
@@ -1145,6 +1252,36 @@ async fn only_the_recorded_project_can_bind_a_recreated_linked_checkout() -> Tes
     let second = checkout.bind_recreated_worktree(&source).await?;
     assert_ne!(first, second);
     assert_eq!(checkout.bind_repository().await?, Some(second));
+    Ok(())
+}
+
+/// Cleanup accepts only current records, like a saved binding or the source of a recreated
+/// worktree. (The overlay test checks that a refused record copies nothing up.)
+#[tokio::test]
+async fn cleanup_refuses_a_source_or_record_saved_in_an_earlier_format() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.commit("root").await?;
+    let sibling = repo.temp.path().join("linked");
+    repo.command(&["worktree", "add", "-b", "linked", sibling.to_str().unwrap()])
+        .await?;
+    let source = repo.git.bind_repository().await?.expect("project binding");
+    let linked = t3_git::Git::new(&sibling);
+    let earlier = t3_git::RepositoryBinding {
+        version: 2,
+        ..source.clone()
+    };
+    let missing_ids = t3_git::RepositoryBinding {
+        ids: None,
+        ..source.clone()
+    };
+    for old in [&earlier, &missing_ids] {
+        let result = linked.cleanup_checkout(Some(old), None).await;
+        assert!(refused_as_changed(&result), "source {old:?}");
+        let result = repo.git.cleanup_checkout(None, Some(old)).await;
+        assert!(refused_as_changed(&result), "record {old:?}");
+    }
+    linked.cleanup_checkout(Some(&source), None).await?;
+    repo.git.cleanup_checkout(None, Some(&source)).await?;
     Ok(())
 }
 

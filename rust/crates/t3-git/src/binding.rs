@@ -22,6 +22,13 @@ pub struct RepositoryBinding {
     pub ids: Option<RepositoryIds>,
 }
 
+impl RepositoryBinding {
+    /// Saved in the current format, with file ids. Earlier records need explicit trust.
+    fn is_current(&self) -> bool {
+        self.version == REPOSITORY_BINDING_VERSION && self.ids.is_some()
+    }
+}
+
 /// The file ids of the `.git` entry at the top-level, the Git directory and the common
 /// directory, so a `.git` replaced at the same path no longer matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -116,21 +123,27 @@ fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
     .into())
 }
 
+/// The device, inode and type of an entry that was read.
 #[cfg(target_os = "linux")]
-fn copy_up_overlay_entry(
-    path: &Path,
-    entry: &std::fs::File,
-    metadata: &std::fs::Metadata,
-) -> rustix::io::Result<()> {
-    use rustix::{
-        fs::{AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, fstat, futimens, utimensat},
-        io::Errno,
-    };
-    use std::os::unix::fs::MetadataExt;
+type EntryKey = (u64, u64, rustix::fs::FileType);
 
-    // Rewriting the access time triggers the copy-up. The modification time is left alone,
-    // so a concurrent Git write is never rolled back.
-    let times = Timestamps {
+#[cfg(target_os = "linux")]
+fn entry_key(metadata: &std::fs::Metadata) -> EntryKey {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        rustix::fs::FileType::from_raw_mode(metadata.mode()),
+    )
+}
+
+/// Rewriting the access time triggers the copy-up. The modification time is left alone, so a
+/// concurrent Git write is never rolled back.
+#[cfg(target_os = "linux")]
+fn copy_up_times(metadata: &std::fs::Metadata) -> rustix::fs::Timestamps {
+    use rustix::fs::{Timespec, Timestamps, UTIME_OMIT};
+    use std::os::unix::fs::MetadataExt;
+    Timestamps {
         last_access: Timespec {
             tv_sec: metadata.atime(),
             tv_nsec: metadata.atime_nsec() as _,
@@ -139,26 +152,68 @@ fn copy_up_overlay_entry(
             tv_sec: 0,
             tv_nsec: UTIME_OMIT,
         },
-    };
-    if metadata.is_symlink() {
-        // An empty path writes the O_PATH | O_NOFOLLOW link itself. Linux 5.8 and later.
-        return utimensat(entry, "", &times, AtFlags::EMPTY_PATH);
     }
-    if !metadata.is_dir() && !metadata.is_file() {
+}
+
+#[cfg(target_os = "linux")]
+fn copy_up_overlay_entry(
+    path: &Path,
+    entry: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> rustix::io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, utimensat},
+        io::Errno,
+    };
+
+    if !metadata.is_dir() && !metadata.is_file() && !metadata.is_symlink() {
         return Err(Errno::INVAL);
     }
-    // futimens needs a readable descriptor, which also works before Linux 5.8. Reopen the
-    // path and write only if it is still the entry that was read.
-    let opened = rustix::fs::open(
+    let times = copy_up_times(metadata);
+    // An empty path writes the O_PATH | O_NOFOLLOW entry itself: no second lookup, and no
+    // read permission, which a `.git` directory with mode 0300 lacks. Linux 5.8 and later.
+    let written = utimensat(entry, "", &times, AtFlags::EMPTY_PATH);
+    if needs_reopen(written, metadata) {
+        return copy_up_by_reopening(path, entry_key(metadata), &times);
+    }
+    written
+}
+
+/// Linux before 5.8 refuses `AT_EMPTY_PATH` with `EINVAL`. A file or directory can then be
+/// reopened, but a symlink cannot.
+#[cfg(target_os = "linux")]
+fn needs_reopen(written: rustix::io::Result<()>, metadata: &std::fs::Metadata) -> bool {
+    written == Err(rustix::io::Errno::INVAL) && !metadata.is_symlink()
+}
+
+/// Before Linux 5.8, futimens needs a readable descriptor. Reopen the path and write only
+/// if it is still the entry that was read.
+#[cfg(target_os = "linux")]
+fn copy_up_by_reopening(
+    path: &Path,
+    read: EntryKey,
+    times: &rustix::fs::Timestamps,
+) -> rustix::io::Result<()> {
+    use rustix::{
+        fs::{FileType, Mode, OFlags, fstat, futimens, open},
+        io::Errno,
+    };
+
+    let opened = open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     let reopened = fstat(&opened)?;
-    if (reopened.st_dev, reopened.st_ino) != (metadata.dev(), metadata.ino()) {
+    if (
+        reopened.st_dev,
+        reopened.st_ino,
+        FileType::from_raw_mode(reopened.st_mode),
+    ) != read
+    {
         return Err(Errno::STALE);
     }
-    futimens(&opened, &times)
+    futimens(&opened, times)
 }
 
 fn file_id(path: &Path, read: FileIdRead) -> std::io::Result<FileId> {
@@ -472,6 +527,15 @@ impl Git {
         recorded: Option<&RepositoryBinding>,
     ) -> Result<Self, GitError> {
         let root = std::fs::canonicalize(self.cwd())?;
+        // Refuse earlier records before reading ids, which can copy up overlay entries.
+        if source.is_some_and(|saved| !saved.is_current())
+            || recorded.is_some_and(|saved| !saved.is_current())
+        {
+            return Err(changed(
+                &root,
+                "The checkout's recorded repository was saved by an earlier version.",
+            ));
+        }
         let marker_path = root.join(".git");
         let (admin, common) = match source {
             Some(source) => (
@@ -672,7 +736,7 @@ impl Git {
         mut self,
         identity: RepositoryBinding,
     ) -> Result<Self, GitError> {
-        if identity.version != REPOSITORY_BINDING_VERSION || identity.ids.is_none() {
+        if !identity.is_current() {
             return Err(changed(
                 self.cwd(),
                 "The saved binding was recorded by an earlier version and cannot prove this is the same repository; trust the repository again to continue.",
@@ -877,8 +941,7 @@ impl Git {
             return Err(invalid_clone());
         }
         if let Some(source) = recreated_from
-            && (source.version != REPOSITORY_BINDING_VERSION
-                || source.ids.is_none()
+            && (!source.is_current()
                 || top_level != resolved
                 || git_dir == common_dir
                 || common_dir != source.common_dir)
@@ -983,8 +1046,9 @@ impl Git {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        FileId, FileIdRead, copy_up_overlay_entry, copy_up_unavailable, file_id, is_overlayfs,
-        open_entry, same_observed_folder,
+        FileId, FileIdRead, copy_up_by_reopening, copy_up_overlay_entry, copy_up_times,
+        copy_up_unavailable, entry_key, file_id, is_overlayfs, needs_reopen, open_entry,
+        same_observed_folder,
     };
     use filetime::FileTime;
     use std::os::unix::fs::{MetadataExt, symlink};
@@ -1064,45 +1128,156 @@ mod tests {
         std::fs::write(&file, "")?;
         std::fs::create_dir(&directory)?;
         for entry in [file, directory] {
-            filetime::set_file_times(&entry, at(READ), at(READ))?;
-            let read = entry.symlink_metadata()?;
-            // Git writes between the read and the copy-up.
-            filetime::set_file_times(&entry, at(LATER), at(LATER))?;
+            for reopen in [false, true] {
+                filetime::set_file_times(&entry, at(READ), at(READ))?;
+                let read = entry.symlink_metadata()?;
+                // Git writes between the read and the copy-up.
+                filetime::set_file_times(&entry, at(LATER), at(LATER))?;
 
-            copy_up_overlay_entry(&entry, &open_entry(&entry)?, &read)?;
+                if reopen {
+                    copy_up_by_reopening(&entry, entry_key(&read), &copy_up_times(&read))?;
+                } else {
+                    copy_up_overlay_entry(&entry, &open_entry(&entry)?, &read)?;
+                }
 
-            assert_eq!(
-                times(&entry.symlink_metadata()?),
-                (pair(READ), pair(LATER)),
-                "{}",
-                entry.display()
-            );
+                assert_eq!(
+                    times(&entry.symlink_metadata()?),
+                    (pair(READ), pair(LATER)),
+                    "{} (reopened: {reopen})",
+                    entry.display()
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn copy_up_writes_a_symlink_itself_even_after_a_rename() -> std::io::Result<()> {
+    fn copy_up_writes_the_entry_that_was_read_even_after_a_rename() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let target = temp.path().join("target");
-        let link = temp.path().join("link");
-        let moved = temp.path().join("moved");
         std::fs::write(&target, "")?;
-        symlink(&target, &link)?;
-        filetime::set_symlink_file_times(&link, at(READ), at(READ))?;
-        let entry = open_entry(&link)?;
-        let read = link.symlink_metadata()?;
-        filetime::set_symlink_file_times(&link, at(LATER), at(LATER))?;
-        std::fs::rename(&link, &moved)?;
-        std::fs::write(&link, "replacement")?;
-        let target_before = target.metadata()?;
-        let replacement_before = link.symlink_metadata()?;
+        for kind in ["file", "directory", "symlink"] {
+            let path = temp.path().join(kind);
+            let moved = temp.path().join(format!("{kind}-moved"));
+            match kind {
+                "file" => std::fs::write(&path, "")?,
+                "directory" => std::fs::create_dir(&path)?,
+                _ => symlink(&target, &path)?,
+            }
+            filetime::set_symlink_file_times(&path, at(READ), at(READ))?;
+            let entry = open_entry(&path)?;
+            let read = path.symlink_metadata()?;
+            filetime::set_symlink_file_times(&path, at(LATER), at(LATER))?;
+            std::fs::rename(&path, &moved)?;
+            std::fs::write(&path, "replacement")?;
+            let target_before = target.metadata()?;
+            let replacement_before = path.symlink_metadata()?;
 
-        copy_up_overlay_entry(&link, &entry, &read)?;
+            copy_up_overlay_entry(&path, &entry, &read)?;
 
-        assert_eq!(times(&moved.symlink_metadata()?), (pair(READ), pair(LATER)));
-        assert_eq!(times(&target.metadata()?), times(&target_before));
-        assert_eq!(times(&link.symlink_metadata()?), times(&replacement_before));
+            assert_eq!(
+                times(&moved.symlink_metadata()?),
+                (pair(READ), pair(LATER)),
+                "{kind}"
+            );
+            assert_eq!(times(&target.metadata()?), times(&target_before), "{kind}");
+            assert_eq!(
+                times(&path.symlink_metadata()?),
+                times(&replacement_before),
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Only an unprivileged run tells the paths apart. overlay_copy_up_keeps_binding checks
+    /// the same case without capabilities.
+    #[test]
+    fn copy_up_needs_no_read_permission() -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, utimensat};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let probe = temp.path().join("probe");
+        std::fs::write(&probe, "")?;
+        let probe_times = copy_up_times(&probe.symlink_metadata()?);
+        if utimensat(&open_entry(&probe)?, "", &probe_times, AtFlags::EMPTY_PATH)
+            == Err(rustix::io::Errno::INVAL)
+        {
+            // Before Linux 5.8, the reopened fallback needs read access by design.
+            eprintln!("Skipping: this kernel refuses AT_EMPTY_PATH");
+            return Ok(());
+        }
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory)?;
+        filetime::set_file_times(&directory, at(READ), at(READ))?;
+        let read = directory.symlink_metadata()?;
+        filetime::set_file_times(&directory, at(LATER), at(LATER))?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300))?;
+        // Without CAP_DAC_OVERRIDE, the directory cannot be opened for reading.
+        let unreadable = std::fs::File::open(&directory).is_err();
+
+        let result = copy_up_overlay_entry(&directory, &open_entry(&directory)?, &read);
+        let reopened = copy_up_by_reopening(&directory, entry_key(&read), &copy_up_times(&read));
+        let after = directory.symlink_metadata()?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+
+        result?;
+        assert_eq!(times(&after), (pair(READ), pair(LATER)));
+        if unreadable {
+            assert_eq!(reopened, Err(rustix::io::Errno::ACCESS));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_file_or_directory_is_reopened_after_an_empty_path_is_refused() -> std::io::Result<()>
+    {
+        use rustix::io::Errno;
+
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("file");
+        let directory = temp.path().join("directory");
+        let link = temp.path().join("link");
+        std::fs::write(&file, "")?;
+        std::fs::create_dir(&directory)?;
+        symlink(&file, &link)?;
+        let [file, directory, link] = [file, directory, link].map(|path| path.symlink_metadata());
+        let (file, directory, link) = (file?, directory?, link?);
+
+        assert!(needs_reopen(Err(Errno::INVAL), &file));
+        assert!(needs_reopen(Err(Errno::INVAL), &directory));
+        assert!(!needs_reopen(Err(Errno::INVAL), &link));
+        for written in [
+            Ok(()),
+            Err(Errno::ACCESS),
+            Err(Errno::PERM),
+            Err(Errno::ROFS),
+        ] {
+            assert!(!needs_reopen(written, &file), "{written:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_refuses_an_entry_of_another_type() -> std::io::Result<()> {
+        use rustix::fs::FileType;
+
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("file");
+        std::fs::write(&file, "")?;
+        let read = file.symlink_metadata()?;
+        let (device, inode, _) = entry_key(&read);
+
+        assert_eq!(
+            copy_up_by_reopening(
+                &file,
+                (device, inode, FileType::Directory),
+                &copy_up_times(&read)
+            ),
+            Err(rustix::io::Errno::STALE)
+        );
+        assert_eq!(times(&file.symlink_metadata()?), times(&read));
         Ok(())
     }
 
@@ -1123,20 +1298,19 @@ mod tests {
     }
 
     #[test]
-    fn copy_up_never_opens_a_symlink_swapped_in_after_the_read() -> std::io::Result<()> {
+    fn reopening_never_opens_a_symlink_swapped_in_after_the_read() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("entry");
         let target = temp.path().join("target");
         std::fs::write(&path, "")?;
         std::fs::write(&target, "")?;
-        let entry = open_entry(&path)?;
-        let read = entry.metadata()?;
+        let read = path.symlink_metadata()?;
         std::fs::remove_file(&path)?;
         symlink(&target, &path)?;
         let target_before = target.metadata()?;
 
         assert_eq!(
-            copy_up_overlay_entry(&path, &entry, &read),
+            copy_up_by_reopening(&path, entry_key(&read), &copy_up_times(&read)),
             Err(rustix::io::Errno::LOOP)
         );
         assert_eq!(times(&target.metadata()?), times(&target_before));
@@ -1144,18 +1318,18 @@ mod tests {
     }
 
     #[test]
-    fn copy_up_refuses_an_entry_replaced_after_it_was_read() -> std::io::Result<()> {
+    fn reopening_refuses_an_entry_replaced_after_it_was_read() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("entry");
         let moved = temp.path().join("moved");
         std::fs::write(&path, "")?;
-        let entry = open_entry(&path)?;
+        let read = path.symlink_metadata()?;
         std::fs::rename(&path, &moved)?;
         std::fs::write(&path, "replacement")?;
         let (moved_before, replacement_before) = (moved.metadata()?, path.metadata()?);
 
         assert_eq!(
-            copy_up_overlay_entry(&path, &entry, &entry.metadata()?),
+            copy_up_by_reopening(&path, entry_key(&read), &copy_up_times(&read)),
             Err(rustix::io::Errno::STALE)
         );
         assert_eq!(times(&moved.metadata()?), times(&moved_before));

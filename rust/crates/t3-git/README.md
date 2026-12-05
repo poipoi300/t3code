@@ -143,16 +143,23 @@ the filesystem provides a stable value.
 | --- | --- | --- |
 | ext4 with birth time, XFS v5, btrfs, tmpfs | Device and inode, plus birth time when the inode is recycled. | A recycled inode with the same birth timestamp still matches, for example within one filesystem clock tick. |
 | Writable kernel overlayfs, such as Docker `overlay2` or rootless Podman with native overlay | Device and inode, plus the upper layer's birth time. Binding copies the entry up first, so Git's later writes keep that birth time. With the upper layer on disk, deleting and re-creating `.git` reuses the device and inode every time; the birth time is what refuses it. | The same as the upper filesystem. An upper filesystem without birth time leaves device and inode only, which a re-created `.git` reuses. |
-| Kernel overlayfs where the copy-up fails with `EROFS` (read-only mount), `EPERM` or `EACCES` (entry owned by another user) | Device and inode only. The binding records no birth time, because a later copy-up by the owner would change it. | A replacement that reuses the device and inode still matches. Nothing can replace the entry through a read-only mount, but the owner of the entry, or a writer of the backing layers, can. |
+| Kernel overlayfs where the copy-up fails with `EROFS` (read-only mount), `EPERM` or `EACCES` (for example, the entry belongs to another user or is immutable, or, before Linux 5.8, cannot be read) | Device and inode only. The binding records no birth time, because a later copy-up by the owner would change it. | A replacement with the same device and inode still matches. Through a read-only mount, only a writer of the backing layers can replace the entry. Through a writable mount, so can the entry's owner and any user who can write the folder that contains it, unless that folder is sticky. |
 | FUSE mounts, including fuse-overlayfs, and filesystems without birth time, such as ext4 with 128-byte inodes, XFS v4 and NFS | Device and inode, plus birth time where the filesystem reports one. | A recycled file ID still matches. If fuse-overlayfs reports a birth time that changes on copy-up, Git's first write after binding requires re-trust. |
 
-On kernel overlayfs, creating a binding (a first `bind_repository` for a scope,
-`rebind_repository` or a recreated worktree) first rewrites the access time of
-each entry it records to the value just read, at full precision, which forces a
-copy-up. The modification time is left alone, so a concurrent Git write is never
-rolled back. The write uses a descriptor reopened without following symlinks and
-checked against the entry that was read (a symlinked `.git` is written through
-its `O_PATH` descriptor, which needs Linux 5.8). A directory is copied up without
+On kernel overlayfs, creating a binding first rewrites the access time of each
+entry it records to the value just read, at full precision, which forces a
+copy-up. These callers create bindings: a first `bind_repository` for a scope,
+`rebind_repository`, `bind_recreated_worktree` (the checkout's `.git` file and
+Git directory), `cleanup_checkout` without a recorded identity (the whole
+checkout for `cleanup_checkout(None, None)`, the linked checkout's `.git` file
+and Git directory with a source), and `cleanup_submodule` (the module's `.git`
+entry and store). The modification time is left alone, so a concurrent Git write
+is never rolled back. The write goes through the entry's own `O_PATH`
+descriptor (`utimensat` with `AT_EMPTY_PATH`), so it needs no second lookup and
+no read permission: a `.git` directory with mode `0300` is still copied up.
+Linux before 5.8 rejects that call; there a file or directory is reopened
+without following symlinks and written only if its device, inode and type still
+match, and a symlinked `.git` cannot be bound. A directory is copied up without
 its children, and a linked worktree's `.git` file is copied whole. Overlayfs also
 copies up the entry's ancestors, such as the checkout folder, which changes their
 birth time and ctime. A folder id observed before the binding, such as the
@@ -160,7 +167,10 @@ destination of `git init` or a clone, is therefore compared by device and inode
 on overlayfs. The identity then records the upper layer's birth time. Comparing
 with a recorded identity never writes these entries: the cache, a saved binding,
 a cleanup handle, the source of a recreated worktree, and the new `.git` of a
-clone are all compared as they are.
+clone are all compared as they are. A saved binding, cleanup record or source
+in an earlier format is refused before any entry is read. On a filesystem that
+reports birth time, a current record without it matches only a kernel overlayfs
+entry whose record carries the overlay flag.
 
 Ordinary Git operations such as `gc`, `repack`, fetches, commits and config
 writes keep the directories in place. Git also rewrites a worktree's
