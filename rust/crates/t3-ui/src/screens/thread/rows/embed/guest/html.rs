@@ -1119,6 +1119,39 @@ mod tests {
     }
 
     #[test]
+    fn tab_skips_the_gallery_popup_before_and_after_restoring_focus() {
+        let mut app = start_gallery();
+        app.wait_for("Open gallery").expect("the page");
+        app.press("role:button[Open gallery]").expect("open");
+        app.wait_for("Wide (1/3)").expect("the first slide");
+
+        app.press_key("shift+tab")
+            .expect("wrap from Close to Next media");
+        app.press_key("enter").expect("activate Next media");
+        assert!(
+            app.screen().shows("Small (2/3)"),
+            "Shift+Tab must skip the unfocused popup"
+        );
+
+        app.press("id:zoomable-viewport").expect("focus and zoom");
+        app.press_key("0").expect("fit");
+        app.press_key("right")
+            .expect("step and restore focus to the popup");
+        app.wait_for("Unavailable (3/3)").expect("the last slide");
+        app.press_key("left").expect("step with focus on the popup");
+        app.wait_for("Small (2/3)")
+            .expect("the restored popup receives gallery keys");
+        app.press_key("tab").expect("move from the popup to Close");
+        app.press_key("shift+tab")
+            .expect("wrap from Close to Next media again");
+        app.press_key("enter").expect("activate Next media");
+        assert!(
+            app.screen().shows("Unavailable (3/3)"),
+            "Shift+Tab must skip the blurred popup"
+        );
+    }
+
+    #[test]
     fn stepping_the_gallery_keeps_focus_on_the_button_the_viewport_blurred_to() {
         let mut app = start_gallery();
         app.wait_for("Open gallery").expect("the page");

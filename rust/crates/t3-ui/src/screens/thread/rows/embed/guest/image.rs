@@ -74,10 +74,17 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
                 ..Default::default()
             },
             move |popup| {
+                let popup_focusable = signal(false);
+                let restore_popup_focus = move || {
+                    // NSH requires a Tab stop for programmatic view focus.
+                    popup_focusable.set(true);
+                    popup_ref.focus();
+                };
                 let zoom = ZoomHandle::default();
                 let pan = zoom.clone();
                 popup
-                    .focusable(true)
+                    .focusable(popup_focusable)
+                    .on_blur(move || popup_focusable.set(false))
                     .on_key_down(move |event: &nsh_core::KeyEvent| {
                         let Some(count) = request.with_untracked(|request| {
                             request.as_ref().map(|request| request.images.len())
@@ -98,7 +105,14 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
                     .child(dynamic(move || {
                         let request = request.get()?;
                         Some(untracked(|| {
-                            gallery(dialog, close_ref, popup_ref, request, offset, zoom.clone())
+                            gallery(
+                                dialog,
+                                close_ref,
+                                restore_popup_focus,
+                                request,
+                                offset,
+                                zoom.clone(),
+                            )
                         }))
                     }))
             },
@@ -110,7 +124,7 @@ pub(super) fn page_image_dialog(request: Signal<Option<HtmlRenderImageRequest>>)
 fn gallery(
     dialog: DialogState,
     close_ref: ElementRef,
-    popup_ref: ElementRef,
+    restore_popup_focus: impl Fn() + 'static,
     request: HtmlRenderImageRequest,
     offset: Signal<i64>,
     zoom: ZoomHandle,
@@ -164,7 +178,7 @@ fn gallery(
                     let image = shown[position.get()].clone();
                     // Base UI's restoreFocus: "popup" when the focused viewport disappears.
                     if zoom.clear() {
-                        popup_ref.focus();
+                        restore_popup_focus();
                     }
                     let zoom = zoom.clone();
                     Some(untracked(|| picture(&image.src, &image.name, zoom)))
