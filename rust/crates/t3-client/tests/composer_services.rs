@@ -3033,13 +3033,17 @@ fn a_draft_another_window_saves_after_a_stash_reaches_this_window() {
 
 type WindowDrafts = ComposerDraftService<fake_server::TestPlatform>;
 
-fn saved_window_draft(h: &Harness, id: &str) -> Option<serde_json::Value> {
+fn saved_window_document(h: &Harness) -> Option<SavedDraftDocument> {
     let bytes = futures::executor::block_on(
         h.platform
             .get(StorageArea::Ordinary, storage_key(DraftFormat::Web)),
     )
     .unwrap()?;
-    SavedDraftDocument::decode_web(&bytes).unwrap().state()["draftsByThreadKey"]
+    Some(SavedDraftDocument::decode_web(&bytes).unwrap())
+}
+
+fn saved_window_draft(h: &Harness, id: &str) -> Option<serde_json::Value> {
+    saved_window_document(h)?.state()["draftsByThreadKey"]
         .get(id)
         .cloned()
 }
@@ -4065,12 +4069,7 @@ fn check_new_thread_stash_session(saved_before_stash: bool) {
 }
 
 fn saved_window_session(h: &Harness, id: &str) -> Option<serde_json::Value> {
-    let bytes = futures::executor::block_on(
-        h.platform
-            .get(StorageArea::Ordinary, storage_key(DraftFormat::Web)),
-    )
-    .unwrap()?;
-    SavedDraftDocument::decode_web(&bytes).unwrap().state()["draftThreadsByThreadKey"]
+    saved_window_document(h)?.state()["draftThreadsByThreadKey"]
         .get(id)
         .cloned()
 }
@@ -4239,6 +4238,87 @@ fn new_thread_stash_keeps_an_empty_route_available_after_leaving_and_saving() {
     let restarted = stash_runtime(&h);
     h.settle();
     assert!(restarted.new_threads().draft_key(id).is_none());
+}
+
+#[test]
+fn a_closed_empty_draft_follows_a_promotion_saved_first_by_another_window() {
+    use t3_client::navigation::new_thread::{Destination, NewThreadView, Target};
+    use t3_client::thread_views::composer::web_drafts;
+
+    let mut h = Harness::new("env");
+    let window = stash_runtime(&h);
+    let id = "y";
+    let target = Target::Draft(id.into());
+    let navigation = window.new_threads();
+    let stash = navigation.prompt_stash(id);
+    h.settle();
+    let drafts = window.composer_drafts();
+    seed_new_thread_stash_draft(&drafts, id, "Stash this prompt");
+    flush_window_drafts(&mut h, &drafts);
+
+    let other = stash_runtime(&h);
+    let other_drafts = other.composer_drafts();
+    let mut route = navigation.watch(target.clone());
+    let mut other_route = other.new_threads().watch(target.clone());
+    let (route, _other_route) = h.run(async move {
+        for route in [&mut route, &mut other_route] {
+            assert!(matches!(
+                route.next().await.unwrap().as_ref(),
+                NewThreadView::Draft(_)
+            ));
+        }
+        (route, other_route)
+    });
+    h.run(stash.stash_current()).unwrap();
+    let reload = other_drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert!(other_drafts.view_key(id).prompt.is_empty());
+    drop(route);
+    drafts.set_prompt(&key(), "Unrelated".into(), 9).unwrap();
+    flush_window_drafts(&mut h, &drafts);
+    let promoted = navigation.draft_key(id).expect("closed draft is retained");
+    assert!(drafts.view_key(id).prompt.is_empty());
+    assert!(saved_window_session(&h, id).is_none());
+    assert!(saved_window_draft(&h, id).is_none());
+
+    // Promote before the other window's debounced prompt save runs.
+    other_drafts.set_prompt_key(id, "Send".into(), 4).unwrap();
+    other_drafts
+        .update(|document| {
+            assert!(web_drafts::mark_promoting(document, id, None));
+            assert!(web_drafts::finalize_promotion(document, id));
+            Ok(())
+        })
+        .unwrap();
+    flush_window_drafts(&mut h, &other_drafts);
+
+    let saved = saved_window_document(&h).unwrap();
+    assert_eq!(
+        saved.state()["promotedDraftRedirects"][id],
+        json!({"environmentId": promoted.environment.0, "threadId": promoted.thread.0})
+    );
+    assert!(saved.state()["draftThreadsByThreadKey"].get(id).is_none());
+    let reload = drafts.clone();
+    h.run(async move { reload.load().await }).unwrap();
+    assert_eq!(
+        drafts.document().borrow()["draftThreadsByThreadKey"].get(id),
+        None,
+        "promotion must drop the retained session from the closed window"
+    );
+
+    let store = window.store();
+    let session = store.begin_session(promoted.environment.clone());
+    let mut shell = fake_server::shell_snapshot(&[&promoted.thread.0]);
+    shell["threads"][0]["latestUserMessageAt"] = json!(fake_server::NOW);
+    store.update_shell(&promoted.environment, session, |state| {
+        state.snapshot = Some(Rc::new(serde_json::from_value(shell).unwrap()));
+        true
+    });
+    assert_eq!(
+        h.run(async move { navigation.resolve(&target).await })
+            .unwrap(),
+        NewThreadView::Navigate(Destination::Thread(promoted))
+    );
 }
 
 #[test]
