@@ -587,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_keeps_one_thousand_bytes() {
+        // Concrete sizes, not the constant: a budget raised by mistake fails here.
+        let kept = "a".repeat(1_000);
+        assert_eq!(bound_text(&kept, MAX_RELEASE_NOTE_TEXT_BYTES, false), kept);
+        let over = "a".repeat(1_001);
+        assert_eq!(
+            bound_text(&over, MAX_RELEASE_NOTE_TEXT_BYTES, false),
+            format!("{}…", "a".repeat(1_000))
+        );
+        let view = release_notes(
+            &state(vec![note("1.2.0", &[&"b".repeat(50_000)], 1.0)], 0.0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(view.notes[0].items[0].as_str().len(), 1_003);
+    }
+
+    #[test]
     fn invisible_and_separator_characters_are_removed() {
         // Arabic letter mark, word joiner, soft hyphen: invisible. Line and paragraph
         // separators break a line as `\n` does.
