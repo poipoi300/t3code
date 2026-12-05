@@ -121,9 +121,17 @@ pub fn release_history_url(repository: Option<&str>) -> String {
     )
 }
 
-/// `getDesktopUpdateReleaseUrl`: the release's tag page, or `None` without a version.
+/// `getDesktopUpdateReleaseUrl`: the release's tag page, or `None` without a version. The
+/// version comes from the update feed, so one longer than [`MAX_RELEASE_NOTE_LABEL_BYTES`] or
+/// holding a control or invisible character names no release; what is kept is percent-encoded
+/// (`encodeURIComponent`) into one path segment.
 pub fn release_url(version: Option<&str>, repository: Option<&str>) -> Option<String> {
     let version = version.map(str::trim).filter(|v| !v.is_empty())?;
+    if version.len() > MAX_RELEASE_NOTE_LABEL_BYTES
+        || version.chars().any(|c| unsafe_char(c, false))
+    {
+        return None;
+    }
     let encoded: String =
         url::form_urlencoded::byte_serialize(version.as_bytes()).collect::<String>();
     // `encodeURIComponent` keeps these; form encoding writes a space as `+`.
@@ -587,6 +595,41 @@ mod tests {
             "abcd e f"
         );
         assert_eq!(bound_text("a\u{2028}b\u{2029}c", 100, true), "a\nb\nc");
+    }
+
+    #[test]
+    fn a_release_link_names_a_bounded_clean_version_only() {
+        // The reviewer's 5 MiB version: the label is cut and no link is built from it.
+        let huge = "1".repeat(5 * 1024 * 1024);
+        let view = release_notes(&state(vec![note(&huge, &["a"], 1.0)], 0.0), None).unwrap();
+        assert!(view.notes[0].version.len() <= MAX_RELEASE_NOTE_LABEL_BYTES + 3);
+        assert_eq!(view.notes[0].release_url, None);
+        assert_eq!(release_url(Some(&huge), None), None);
+        // 64 bytes is a version; 65 is not.
+        let longest = "1".repeat(64);
+        assert_eq!(
+            release_url(Some(&longest), None),
+            Some(format!(
+                "https://github.com/pingdotgg/t3code/releases/tag/v{longest}"
+            ))
+        );
+        assert_eq!(release_url(Some(&"1".repeat(65)), None), None);
+        // A version that hides or reorders characters names no release.
+        for hidden in ["1.2.0\u{202E}", "1.\u{200B}2.0", "1.2\n.0", "1.2.0\u{00AD}"] {
+            assert_eq!(release_url(Some(hidden), None), None, "{hidden:?}");
+            let view = release_notes(&state(vec![note(hidden, &["a"], 1.0)], 0.0), None).unwrap();
+            assert_eq!(view.notes[0].release_url, None, "{hidden:?}");
+        }
+        // What is kept is percent-encoded into the path.
+        let url = release_url(Some("1.0.0?x=1#y"), None).unwrap();
+        assert_eq!(
+            url,
+            "https://github.com/pingdotgg/t3code/releases/tag/v1.0.0%3Fx%3D1%23y"
+        );
+        assert!(
+            url::Url::parse(&url)
+                .is_ok_and(|parsed| parsed.query().is_none() && parsed.fragment().is_none())
+        );
     }
 
     #[test]
