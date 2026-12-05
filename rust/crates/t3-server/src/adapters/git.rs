@@ -428,7 +428,7 @@ impl GitAdapter {
                 bindings
                     .trust(folder)
                     .await
-                    .map_err(|_| error(saved_bindings_unreadable(folder), OPERATION))?;
+                    .map_err(|_| error(saved_bindings_error("updated"), OPERATION))?;
             }
             vcs.broadcaster().forget_checkout(folder).await;
         }
@@ -446,7 +446,7 @@ impl GitAdapter {
                 bindings
                     .record_created(folder, binding)
                     .await
-                    .map_err(|_| saved_bindings_unreadable(folder))?;
+                    .map_err(|_| saved_bindings_error("updated"))?;
             }
             vcs.broadcaster().forget_checkout(folder).await;
         }
@@ -968,12 +968,22 @@ impl SavedRepositoryBindings for crate::adapters::orchestration::OrchestrationAd
     }
 }
 
-/// An unreadable bindings store cannot prove the folder's repository, so reads fail closed.
-fn saved_bindings_unreadable(path: &Path) -> GitError {
-    GitError::RepositoryChanged {
-        path: path.to_owned(),
-        detail: "T3 Code cannot read its saved repository bindings.",
+#[cfg(feature = "local-services")]
+fn saved_bindings_error(action: &str) -> GitError {
+    t3_git::CommandError {
+        operation: "repository-bindings".into(),
+        command: "git".into(),
+        cwd: String::new(),
+        argument_count: 0,
+        exit_code: None,
+        reason: None,
+        detail: format!(
+            "The saved repository bindings file (repository-bindings.json) could not be {action}."
+        ),
+        stdout_length: 0,
+        stderr_length: 0,
     }
+    .into()
 }
 
 fn error(error: GitError, operation: &str) -> Error {
@@ -1195,7 +1205,7 @@ pub mod vcs {
             bindings
                 .saved_repository(cwd)
                 .await
-                .map_err(|_| saved_bindings_unreadable(cwd))
+                .map_err(|_| saved_bindings_error("read"))
         }
     }
 

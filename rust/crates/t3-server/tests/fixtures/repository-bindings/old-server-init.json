@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "bindings": {
+    "/fixture-root/worktrees/dot": {
+      "repository": {
+        "version": 3,
+        "top_level": "/fixture-root/worktrees/dot",
+        "git_dir": "/fixture-root/worktrees/dot/.git",
+        "common_dir": "/fixture-root/worktrees/dot/.git",
+        "ids": {
+          "git_entry": {
+            "device": 66307,
+            "inode": 24678998,
+            "birth_time": [
+              1796491418,
+              378177065
+            ]
+          },
+          "git_dir": {
+            "device": 66307,
+            "inode": 24678998,
+            "birth_time": [
+              1796491418,
+              378177065
+            ]
+          },
+          "common_dir": {
+            "device": 66307,
+            "inode": 24678998,
+            "birth_time": [
+              1796491418,
+              378177065
+            ]
+          }
+        }
+      }
+    },
+    "/fixture-root/worktrees/slash": {
+      "repository": {
+        "version": 3,
+        "top_level": "/fixture-root/worktrees/slash",
+        "git_dir": "/fixture-root/worktrees/slash/.git",
+        "common_dir": "/fixture-root/worktrees/slash/.git",
+        "ids": {
+          "git_entry": {
+            "device": 66307,
+            "inode": 24678957,
+            "birth_time": [
+              1796491418,
+              358176790
+            ]
+          },
+          "git_dir": {
+            "device": 66307,
+            "inode": 24678957,
+            "birth_time": [
+              1796491418,
+              358176790
+            ]
+          },
+          "common_dir": {
+            "device": 66307,
+            "inode": 24678957,
+            "birth_time": [
+              1796491418,
+              358176790
+            ]
+          }
+        }
+      }
+    },
+    "/fixture-root/worktrees/unrelated": {
+      "repository": null
+    }
+  },
+  "aliases": {
+    "/fixture-root/worktrees/dot/.": "/fixture-root/worktrees/dot",
+    "/fixture-root/worktrees/slash/": "/fixture-root/worktrees/slash"
+  }
+}

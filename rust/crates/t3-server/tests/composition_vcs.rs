@@ -1113,3 +1113,67 @@ async fn a_worktree_created_through_the_server_is_recorded_as_trusted() {
     s.socket.close(None).await.unwrap();
     s.runtime.take().unwrap().shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn old_noncanonical_aliases_do_not_block_unrelated_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let unrelated = home.join("worktrees").join("unrelated");
+    let unseen = home.join("worktrees").join("unseen");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    repository(&unseen);
+    std::fs::create_dir_all(home.join("userdata")).unwrap();
+    // Captured from vcs.init on 830348c610. These lookups do not depend on the two
+    // initialized repositories' original filesystem identities.
+    let fixture = include_str!("fixtures/repository-bindings/old-server-init.json");
+    std::fs::write(
+        home.join("userdata").join("repository-bindings.json"),
+        fixture.replace("/fixture-root", canonical(home).to_str().unwrap()),
+    )
+    .unwrap();
+    let mut s = Server::start_in(temp).await;
+    for (folder, is_repo) in [(unrelated, false), (unseen, true)] {
+        let status = ok(s
+            .call(
+                "vcs.refreshStatus",
+                json!({"cwd": folder.to_str().unwrap()}),
+            )
+            .await);
+        assert_eq!(status["isRepo"], is_repo, "{status}");
+    }
+    s.socket.close(None).await.unwrap();
+    s.runtime.take().unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_saved_bindings_are_reported_as_a_file_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let folder = home.join("worktrees").join("unseen");
+    repository(&folder);
+    std::fs::create_dir_all(home.join("userdata")).unwrap();
+    std::fs::write(
+        home.join("userdata").join("repository-bindings.json"),
+        "invalid JSON containing private state",
+    )
+    .unwrap();
+    let mut s = Server::start_in(temp).await;
+    let error = failure(
+        s.call(
+            "vcs.refreshStatus",
+            json!({"cwd": folder.to_str().unwrap()}),
+        )
+        .await,
+    );
+    assert_eq!(error["_tag"], "GitCommandError", "{error}");
+    assert_eq!(error["operation"], "repository-bindings", "{error}");
+    assert_eq!(
+        error["detail"],
+        "The saved repository bindings file (repository-bindings.json) could not be read.",
+        "{error}"
+    );
+    assert_eq!(error["cwd"], "", "{error}");
+    s.socket.close(None).await.unwrap();
+    s.runtime.take().unwrap().shutdown().await.unwrap();
+}
