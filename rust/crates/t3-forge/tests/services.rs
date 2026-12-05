@@ -422,6 +422,9 @@ async fn real_git_clone_failure_redacts_userinfo_and_query_from_snapshots_and_er
 async fn a_clone_carries_its_identity_across_replacement_before_binding() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // The caller authorizes a canonical path even when TMPDIR has a symlink component.
+    #[cfg(unix)]
+    let root = &root.canonicalize().unwrap();
     let source = root.join("source");
     let destination = root.join("destination");
     std::fs::create_dir(&source).unwrap();
@@ -441,12 +444,23 @@ async fn a_clone_carries_its_identity_across_replacement_before_binding() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        cloned.identity.ids.unwrap().git_entry,
+        t3_git::FileId::directory(&destination.join(".git")).unwrap()
+    );
+    let destination_git = git(&destination);
+    destination_git
+        .clone()
+        .with_repository_binding(cloned.identity.clone())
+        .await
+        .unwrap();
+
     std::fs::rename(destination.join(".git"), root.join("original-metadata")).unwrap();
     std::fs::rename(source.join(".git"), destination.join(".git")).unwrap();
-    assert!(
-        git(&destination)
+    assert!(matches!(
+        destination_git
             .with_repository_binding(cloned.identity)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(t3_git::GitError::RepositoryChanged { .. })
+    ));
 }

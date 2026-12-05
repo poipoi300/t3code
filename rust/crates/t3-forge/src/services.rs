@@ -994,10 +994,13 @@ mod clone_identity_tests {
     #[tokio::test]
     async fn replacing_clone_metadata_before_binding_is_refused() {
         let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source");
-        let target = temp.path().join("target");
+        let root = temp.path();
+        #[cfg(unix)]
+        let root = &root.canonicalize().unwrap();
+        let source = root.join("source");
+        let target = root.join("target");
         std::fs::create_dir(&source).unwrap();
-        let git = t3_git::Git::new(temp.path());
+        let git = t3_git::Git::new(root);
         git.at(&source).init_repository().await.unwrap();
         git.execute(
             &[
@@ -1012,11 +1015,16 @@ mod clone_identity_tests {
         .unwrap();
         let proof =
             CloneMetadata::capture(&target, t3_git::FileId::directory(&target).unwrap()).unwrap();
-        std::fs::rename(target.join(".git"), temp.path().join("first")).unwrap();
+        let original = root.join("first");
+        std::fs::rename(target.join(".git"), &original).unwrap();
         std::fs::rename(source.join(".git"), target.join(".git")).unwrap();
         assert!(
             proof.bind(&git).await.is_err(),
             "the clone accepted replacement metadata"
         );
+
+        std::fs::rename(target.join(".git"), source.join(".git")).unwrap();
+        std::fs::rename(original, target.join(".git")).unwrap();
+        proof.bind(&git).await.unwrap();
     }
 }
