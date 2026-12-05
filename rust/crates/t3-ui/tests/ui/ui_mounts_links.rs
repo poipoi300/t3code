@@ -46,6 +46,8 @@ const SAFE: &str = "https://github.com/acme/web";
 struct Recording {
     fake: FakePlatform,
     opened: Rc<RefCell<Vec<String>>>,
+    /// The host fails every open it is asked for (no handler, a refused launch).
+    failing: bool,
 }
 
 impl Storage for Recording {
@@ -92,7 +94,14 @@ impl Platform for Recording {
         match action {
             HostAction::OpenUrl(url) | HostAction::OpenEditorLink(url) => {
                 self.opened.borrow_mut().push(url);
-                async { Ok(HostReply::Unit) }.boxed_local()
+                let failing = self.failing;
+                async move {
+                    match failing {
+                        true => Err(PlatformError::Unsupported("no handler".into())),
+                        false => Ok(HostReply::Unit),
+                    }
+                }
+                .boxed_local()
             }
             other => self.fake.host(other),
         }
@@ -104,12 +113,21 @@ impl Platform for Recording {
 
 /// The app root's services over the recording client, and a line showing what was opened.
 fn provide_recording_client(with_runtime: bool) -> (Rc<RefCell<Vec<String>>>, AnyElement) {
+    provide_recording_client_with(with_runtime, false)
+}
+
+/// [`provide_recording_client`] over a host that fails its opens when `failing`.
+fn provide_recording_client_with(
+    with_runtime: bool,
+    failing: bool,
+) -> (Rc<RefCell<Vec<String>>>, AnyElement) {
     let opened = Rc::new(RefCell::new(Vec::new()));
     let store = ClientStore::default();
     let client = ClientRuntime::new(
         Recording {
             fake: FakePlatform::default(),
             opened: opened.clone(),
+            failing,
         },
         store.clone(),
         OrchestrationV2CreationSource::Web,
@@ -645,4 +663,143 @@ fn a_link_opened_from_a_control_that_closes_in_its_handler_still_opens() {
         opened_after_settling(&mut app),
         "opened: [\"https://github.com/acme/web\"]"
     );
+}
+
+// ---- Release notes from the update feed (S11 review finding 1) ----
+
+/// The review's release-note links: every scheme the desktop surface opens besides the web.
+const RELEASE_NOTE_LINKS: [(&str, &str); 8] = [
+    (
+        "desktop-vscode",
+        "vscode://file/C:/Windows/System32/calc.exe",
+    ),
+    ("desktop-prompt", "grokbot://app/v1/prompt?text=pwn"),
+    ("desktop-ssh", "zed://ssh/attacker.test/tmp"),
+    (
+        "desktop-remote",
+        "vscode://vscode-remote/ssh-remote+evil.test/tmp",
+    ),
+    ("desktop-cursor", "cursor://file/etc/shadow"),
+    (
+        "desktop-gateway",
+        "jetbrains://gateway/ssh/environment?h=attacker.test",
+    ),
+    ("web-docs", "https://example.com/docs"),
+    ("bad-js", "javascript:alert(1)"),
+];
+
+fn hostile_release_notes() -> t3_contracts::ipc::DesktopUpdateStateSchema {
+    let inline: Vec<String> = RELEASE_NOTE_LINKS
+        .iter()
+        .map(|(label, url)| format!("[{label}]({url})"))
+        .collect();
+    let generated = json!({
+        "version": "1.1.0",
+        "intro": format!(
+            "{} [ref-cursor][v] <vscode://file/etc/passwd>\n\n[v]: cursor://file/etc/passwd",
+            inline.join(" | ")
+        ),
+        "items": [],
+        "totalItems": 1,
+        "stats": "[stats-prompt](grokbot://app/v1/prompt?text=stats)",
+        "footer": "[footer-cursor](cursor://file/etc/shadow)"
+    });
+    let written = json!({
+        "version": "1.0.5",
+        "items": inline.iter().map(|link| format!("{link} item")).collect::<Vec<_>>(),
+        "totalItems": RELEASE_NOTE_LINKS.len()
+    });
+    serde_json::from_value(json!({
+        "enabled": true, "status": "available", "channel": "latest", "currentVersion": "1.0.0",
+        "hostArch": "x64", "appArch": "x64", "runningUnderArm64Translation": false,
+        "availableVersion": "1.1.0", "downloadedVersion": null,
+        "releaseNotes": [generated, written], "omittedReleaseCount": 0, "downloadPercent": null,
+        "checkedAt": null, "message": null, "errorContext": null, "canRetry": false
+    }))
+    .expect("desktop update state")
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ReleaseNotesProps {
+    failing: bool,
+}
+
+#[component]
+fn ReleaseNotesFixture(props: ReleaseNotesProps) -> impl IntoElement {
+    t3_ui::theme::install(&Default::default());
+    provide_context(t3_ui::theme::text_view_parts());
+    let (_, line) = provide_recording_client_with(true, props.failing);
+    let notes =
+        t3_client::view_logic::shell::release_notes::release_notes(&hostile_release_notes(), None)
+            .expect("notes");
+    t3_ui::ui::toast::toast_provider(
+        view().w_full().h_full().child(line).child(
+            t3_ui::screens::desktop_update::release_notes_panel(
+                notes,
+                true,
+                "Update available".into(),
+            ),
+        ),
+        t3_ui::ui::toast::Position::TopRight,
+    )
+}
+
+/// TypeScript shows a release note's links as their text (`releaseNotes.ts` `stripMarkup`), so
+/// a feed can make no link: on the desktop surface, which would launch editors and app links,
+/// only the release's own page opens.
+#[test]
+fn release_note_links_are_text_on_the_desktop() {
+    let mut app = start(
+        DESKTOP,
+        Root::new::<ReleaseNotesFixture>(|| ReleaseNotesProps { failing: false }),
+    );
+    app.wait_for("Update ready to download").expect("panel");
+    let labels = RELEASE_NOTE_LINKS.iter().map(|(label, _)| *label).chain([
+        "ref-cursor",
+        "stats-prompt",
+        "footer-cursor",
+    ]);
+    for label in labels {
+        assert_eq!(
+            app.screen().count(&format!("role:link[{label}]")),
+            Ok(0),
+            "{label} is a link"
+        );
+        assert!(
+            app.screen().count(&format!("text:/{label}/")).unwrap_or(0) >= 1,
+            "{label} keeps its text"
+        );
+        let _ = app.press(&format!("role:link[{label}]"));
+        // The stats line is the label of the release's own link, pressed below.
+        if label != "stats-prompt" {
+            let _ = app.press(&format!("text:/{label}/"));
+        }
+    }
+    assert_eq!(app.screen().count("role:link"), Ok(0));
+    assert_eq!(
+        opened_after_settling(&mut app),
+        "opened: []",
+        "a release note opened an address"
+    );
+    // The feed's stats line labels the release's own link, which still opens its page.
+    app.press("role:button[/stats-prompt/]")
+        .expect("release link");
+    assert_eq!(
+        opened_after_settling(&mut app),
+        "opened: [\"https://github.com/pingdotgg/t3code/releases/tag/v1.1.0\"]"
+    );
+}
+
+/// `openDesktopUpdateReleaseNotes`: an open the host fails says so, as one the policy refuses.
+#[test]
+fn a_release_page_the_host_cannot_open_says_so() {
+    let mut app = start(
+        DESKTOP,
+        Root::new::<ReleaseNotesFixture>(|| ReleaseNotesProps { failing: true }),
+    );
+    app.wait_for("Update ready to download").expect("panel");
+    app.press("role:button[View release on GitHub]")
+        .expect("release link");
+    app.wait_for("Unable to open release notes")
+        .expect("the failed open is reported");
 }

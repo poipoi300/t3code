@@ -7,14 +7,20 @@
 //!
 //! Release notes come from a remote release feed. The client bounds them
 //! (`t3_client::view_logic::shell::release_notes`); this view parses each text with raw HTML off,
-//! shows images as their alt text, and keeps only links the app's opener policy accepts
-//! (`safe_external_url`). Unlike a chat message, a note resolves no local file or thread link.
+//! shows images as their alt text and links as their text, as TypeScript strips a note's links
+//! (`apps/desktop/src/updates/releaseNotes.ts` `stripMarkup`). A note opens nothing: the desktop
+//! opener also launches editor and app links, which a release feed must never reach. Only the
+//! release's own GitHub page opens, from the link under it.
 
 use std::rc::Rc;
 
 use futures::future::LocalBoxFuture;
-use nsh_base::text_view::{Block, CustomNode, Document, Inline, MarkdownOptions, Parser};
+use nsh_base::text_view::{Block, Document, Inline, MarkdownOptions, Parser};
 use nsh_core::prelude::*;
+use t3_client::persistence::external_links::is_web_url;
+use t3_client::view_logic::session::timestamps::{
+    format_relative_elapsed, relative_time_elapsed_ms,
+};
 use t3_client::view_logic::shell::release_notes::{
     NoteText, ReleaseHeading, ReleaseLinkLabel, ReleaseNotesView, release_age_days, release_url,
 };
@@ -23,7 +29,7 @@ use t3_contracts::ipc::{
 };
 
 use crate::i18n::{Text, Value, t, tr};
-use crate::runtime::services::links::{LinkOpener, external_link, link_opener_here};
+use crate::runtime::services::links::{LinkOpener, link_opener_here};
 use crate::theme::tw;
 use crate::ui::icon::{Icon, icon_with_class};
 use crate::ui::toast::{Action, ToastOptions, Variant, stacked_thread_toast, toast_manager};
@@ -147,17 +153,24 @@ pub fn status_icon(state: StatusIcon, percent: Option<f64>) -> AnyElement {
         .into_element()
 }
 
-/// `openDesktopUpdateReleaseNotes`: through the app's opener; a refused or failed open says so.
+/// `openDesktopUpdateReleaseNotes`: a web page through the app's opener; one that is not a web
+/// address, that the policy refuses or that the host fails to open says so
+/// (`desktopUpdate.toast.tsx`: "Unable to open release notes" when `openExternal` throws or
+/// answers `false`).
 pub fn open_release_notes(opener: &LinkOpener, url: &str) {
-    if opener.checked(url).is_some() {
-        opener.open(url.to_owned());
-    } else {
-        toast_manager().add(ToastOptions {
-            variant: Variant::Error,
-            title: Text::from("Unable to open release notes"),
-            ..ToastOptions::default()
-        });
+    if !is_web_url(url) {
+        release_notes_unavailable();
+        return;
     }
+    opener.open_or_else(url.to_owned(), release_notes_unavailable);
+}
+
+fn release_notes_unavailable() {
+    toast_manager().add(ToastOptions {
+        variant: Variant::Error,
+        title: Text::from("Unable to open release notes"),
+        ..ToastOptions::default()
+    });
 }
 
 /// `showDesktopUpdateDownloadedToast`: "Read more" opens the downloaded release's page.
@@ -279,25 +292,19 @@ fn block_depth(blocks: &[Block]) -> usize {
         .unwrap_or(0)
 }
 
-const NOTE_LINK: &str = "release-note-link";
-
-/// Links the opener accepts become [`NOTE_LINK`] nodes; any other link leaves its text, and an
-/// image leaves its alt text. Nothing in a note loads or opens without the policy.
-fn guard_inlines(inlines: &mut Vec<Inline>, accept: &dyn Fn(&str) -> bool) {
+/// A link leaves its text, an image its alt text and a footnote reference its label as written
+/// (the note's footnotes are dropped). Nothing in a note loads or opens.
+fn guard_inlines(inlines: &mut Vec<Inline>) {
     let mut out = Vec::with_capacity(inlines.len());
     for mut inline in std::mem::take(inlines) {
         match &mut inline {
-            Inline::Link { url, content, .. } => {
-                guard_inlines(content, accept);
-                match accept(url) {
-                    true => out.push(Inline::Custom(
-                        CustomNode::new(NOTE_LINK)
-                            .with_attribute("href", url.clone())
-                            .with_text(content.iter().map(Inline::plain_text).collect::<String>())
-                            .with_content(std::mem::take(content)),
-                    )),
-                    false => out.append(content),
-                }
+            Inline::Link { content, .. } => {
+                guard_inlines(content);
+                out.append(content);
+                continue;
+            }
+            Inline::FootnoteReference { label, .. } => {
+                out.push(Inline::text(format!("[^{label}]")));
                 continue;
             }
             Inline::Image(image) => {
@@ -313,7 +320,7 @@ fn guard_inlines(inlines: &mut Vec<Inline>, accept: &dyn Fn(&str) -> bool) {
             | Inline::Highlight { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
-            | Inline::Small { content } => guard_inlines(content, accept),
+            | Inline::Small { content } => guard_inlines(content),
             Inline::Custom(node) => {
                 // The parser makes no custom nodes without plugins; keep only its text.
                 out.push(Inline::text(node.text.clone()));
@@ -326,27 +333,25 @@ fn guard_inlines(inlines: &mut Vec<Inline>, accept: &dyn Fn(&str) -> bool) {
     *inlines = out;
 }
 
-fn guard_blocks(blocks: &mut Vec<Block>, accept: &dyn Fn(&str) -> bool) {
+fn guard_blocks(blocks: &mut Vec<Block>) {
     for block in blocks.iter_mut() {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
-                guard_inlines(content, accept)
-            }
-            Block::Blockquote { children, .. } => guard_blocks(children, accept),
+            Block::Paragraph { content } | Block::Heading { content, .. } => guard_inlines(content),
+            Block::Blockquote { children, .. } => guard_blocks(children),
             Block::List { items, .. } => {
                 for item in items {
-                    guard_blocks(&mut item.children, accept);
+                    guard_blocks(&mut item.children);
                 }
             }
             Block::Details {
                 summary, children, ..
             } => {
-                guard_inlines(summary, accept);
-                guard_blocks(children, accept);
+                guard_inlines(summary);
+                guard_blocks(children);
             }
             Block::Table(table) => {
                 for cell in table.head.iter_mut().chain(table.rows.iter_mut().flatten()) {
-                    guard_inlines(&mut cell.content, accept);
+                    guard_inlines(&mut cell.content);
                 }
             }
             _ => {}
@@ -355,9 +360,9 @@ fn guard_blocks(blocks: &mut Vec<Block>, accept: &dyn Fn(&str) -> bool) {
     blocks.retain(|block| !matches!(block, Block::Custom(_)));
 }
 
-/// A note's Markdown as the view shows it, or `None` when it nests too deeply to build. `accept`
-/// is the opener policy: a link it refuses keeps only its text.
-pub fn guarded_note_document(source: &str, accept: &dyn Fn(&str) -> bool) -> Option<Document> {
+/// A note's Markdown as the view shows it, with no link, image or footnote, or `None` when it
+/// nests too deeply to build.
+pub fn guarded_note_document(source: &str) -> Option<Document> {
     let mut document = Parser::new()
         .options(MarkdownOptions {
             html: false,
@@ -370,7 +375,7 @@ pub fn guarded_note_document(source: &str, accept: &dyn Fn(&str) -> bool) -> Opt
         return None;
     }
     document.footnotes.clear();
-    guard_blocks(&mut document.blocks, accept);
+    guard_blocks(&mut document.blocks);
     Some(document)
 }
 
@@ -384,7 +389,6 @@ fn note_classes() -> nsh_base::text_view::TextViewClasses {
 
 /// One note text: Markdown through the guard, or the text as written.
 pub fn note_text(note: &NoteText) -> AnyElement {
-    let opener = link_opener_here();
     let plain = |value: &str| {
         text(SharedString::from(value.to_owned()))
             .app_class(tw("text-xs leading-5 text-popover-foreground"))
@@ -394,41 +398,35 @@ pub fn note_text(note: &NoteText) -> AnyElement {
         NoteText::Plain(value) => return plain(value),
         NoteText::Markdown(value) => value,
     };
-    let Some(document) = guarded_note_document(source, &|url| opener.checked(url).is_some()) else {
+    let Some(document) = guarded_note_document(source) else {
         return plain(source);
     };
     nsh_base::text_view()
         .document(move || Some(document.clone()))
         .classes(note_classes())
-        .render_custom(move |node: &CustomNode| {
-            let Some(href) = node.attributes.get("href").cloned() else {
-                return text(SharedString::from(node.text.clone())).into_element();
-            };
-            let label = node.text.clone();
-            let content = Document::new(vec![Block::paragraph(node.content.clone())]);
-            untracked(move || {
-                external_link(move || Some(href.clone()), |_| {})
-                    .accessibility_label(Some(SharedString::from(label.clone())))
-                    .app_class(tw("text-info-foreground no-underline"))
-                    .child(
-                        nsh_base::text_view()
-                            .document(Some(content))
-                            .classes(note_classes()),
-                    )
-                    .into_element()
-            })
-        })
         .selectable(true)
         .into_element()
 }
 
-/// `formatReleaseAge` for a build day; feed timestamps show as written.
 fn release_age(released_at: &str) -> String {
-    let today = (nsh_core::time::unix_ms() / 86_400_000.0).floor() as i64;
-    match release_age_days(released_at, today) {
-        Some(0) => t("today"),
-        Some(days) => tr("{days}d ago", &[("days", Value::Int(days))]),
-        None => released_at.to_owned(),
+    release_age_at(released_at, nsh_core::time::unix_ms() as i64)
+}
+
+/// `formatReleaseAge`: a build day reads "today" or "{days}d ago", a feed timestamp as
+/// `formatRelativeTimeLabel` ("3h ago"), and anything else as nothing.
+fn release_age_at(released_at: &str, now_ms: i64) -> String {
+    match release_age_days(released_at, now_ms.div_euclid(86_400_000)) {
+        Some(0) => return t("today"),
+        Some(days) => return tr("{days}d ago", &[("days", Value::Int(days))]),
+        None => {}
+    }
+    let Some(at) = t3_client::time::epoch_ms(released_at) else {
+        return String::new();
+    };
+    let parts = format_relative_elapsed(relative_time_elapsed_ms(at, now_ms));
+    match parts.suffix {
+        Some(suffix) => format!("{} {suffix}", parts.value),
+        None => parts.value,
     }
 }
 
@@ -575,14 +573,6 @@ mod tests {
         assert_eq!(normalize_percent(None), 0.0);
     }
 
-    fn web(url: &str) -> bool {
-        t3_client::persistence::external_links::safe_external_url(
-            url,
-            t3_client::persistence::external_links::ExternalUrlSurface::Web,
-        )
-        .is_some()
-    }
-
     fn inlines(document: &Document) -> Vec<Inline> {
         match document.blocks.as_slice() {
             [Block::Paragraph { content }] => content.clone(),
@@ -590,35 +580,96 @@ mod tests {
         }
     }
 
+    /// Whether `inlines` hold a link, an image, a footnote reference or a custom node.
+    fn opens_anything(inlines: &[Inline]) -> bool {
+        inlines.iter().any(|inline| match inline {
+            Inline::Link { .. }
+            | Inline::Image(_)
+            | Inline::FootnoteReference { .. }
+            | Inline::Custom(_) => true,
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content } => opens_anything(content),
+            _ => false,
+        })
+    }
+
+    /// The review's probe links, and the web links TypeScript strips all the same
+    /// (`releaseNotes.ts` `stripMarkup`): every one is its text.
     #[test]
-    fn only_links_the_policy_accepts_stay_links() {
-        let document = guarded_note_document(
-            "[ok](https://example.com) [bad](javascript:alert(1)) [file](file:///etc/passwd) <https://auto.test>",
-            &web,
-        )
-        .expect("shallow");
-        let links: Vec<_> = inlines(&document)
-            .into_iter()
-            .filter_map(|inline| match inline {
-                Inline::Custom(node) if node.name == NOTE_LINK => {
-                    node.attributes.get("href").cloned()
-                }
-                Inline::Link { url, .. } => panic!("unguarded link {url}"),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(links, ["https://example.com", "https://auto.test"]);
-        let text: String = inlines(&document).iter().map(Inline::plain_text).collect();
-        assert!(text.contains("bad") && text.contains("file"), "{text}");
+    fn a_release_note_link_is_its_text_whatever_the_scheme() {
+        for (source, shown) in [
+            ("[ok](https://example.com)", "ok"),
+            ("[bad](javascript:alert(1))", "bad"),
+            ("[file](file:///etc/passwd)", "file"),
+            ("<https://auto.test>", "https://auto.test"),
+            (
+                "[desktop-vscode](vscode://file/C:/Windows/System32/calc.exe)",
+                "desktop-vscode",
+            ),
+            (
+                "[desktop-prompt](grokbot://app/v1/prompt?text=pwn)",
+                "desktop-prompt",
+            ),
+            ("[desktop-ssh](zed://ssh/attacker.test/tmp)", "desktop-ssh"),
+            (
+                "[ref-vscode][v]\n\n[v]: cursor://file/etc/passwd",
+                "ref-vscode",
+            ),
+            (
+                "[item-vscode](vscode://vscode-remote/ssh-remote+evil.test/tmp)",
+                "item-vscode",
+            ),
+            (
+                "[gateway](jetbrains://gateway/ssh/environment?h=attacker.test)",
+                "gateway",
+            ),
+            (
+                "[stats-prompt](grokbot://app/v1/prompt?text=stats)",
+                "stats-prompt",
+            ),
+            ("[footer-cursor](cursor://file/etc/shadow)", "footer-cursor"),
+            ("**[bold](vscode://file/x)**", "bold"),
+        ] {
+            let document = guarded_note_document(source).expect("shallow");
+            let content = inlines(&document);
+            assert!(!opens_anything(&content), "{source}: {content:?}");
+            let text: String = content.iter().map(Inline::plain_text).collect();
+            assert_eq!(text, shown, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_footnote_reference_reads_as_written() {
+        let document = guarded_note_document("Footnote[^fn1]\n\n[^fn1]: https://evil.example")
+            .expect("shallow");
+        assert!(document.footnotes.is_empty());
+        let content = inlines(&document);
+        assert!(!opens_anything(&content), "{content:?}");
+        let text: String = content.iter().map(Inline::plain_text).collect();
+        assert_eq!(text, "Footnote[^fn1]");
+    }
+
+    #[test]
+    fn a_release_reads_its_age_as_the_web_does() {
+        let now = t3_client::time::epoch_ms("2026-12-04T12:00:00Z").expect("now");
+        assert_eq!(release_age_at("2026-12-04", now), "today");
+        assert_eq!(release_age_at("2026-12-02", now), "2d ago");
+        assert_eq!(release_age_at("2026-12-04T09:00:00Z", now), "3h ago");
+        assert_eq!(release_age_at("2026-12-04T11:59:30Z", now), "just now");
+        assert_eq!(release_age_at("yesterday-ish", now), "");
     }
 
     #[test]
     fn images_become_alt_text_and_html_stays_text() {
-        let document = guarded_note_document(
-            "![pixel](https://evil.test/p.png) <img src=x onerror=y>",
-            &web,
-        )
-        .expect("shallow");
+        let document =
+            guarded_note_document("![pixel](https://evil.test/p.png) <img src=x onerror=y>")
+                .expect("shallow");
         let content = inlines(&document);
         assert!(
             content
@@ -634,8 +685,8 @@ mod tests {
     #[test]
     fn a_document_nested_past_its_budget_is_refused() {
         let deep = format!("{} deep", "> ".repeat(MAX_DOCUMENT_DEPTH + 2));
-        assert!(guarded_note_document(&deep, &web).is_none());
+        assert!(guarded_note_document(&deep).is_none());
         let shallow = format!("{} ok", "> ".repeat(MAX_DOCUMENT_DEPTH - 1));
-        assert!(guarded_note_document(&shallow, &web).is_some());
+        assert!(guarded_note_document(&shallow).is_some());
     }
 }

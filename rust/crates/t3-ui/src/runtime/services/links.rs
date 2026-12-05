@@ -109,17 +109,25 @@ impl LinkOpener {
     /// Opens `raw` outside the app if the policy allows it; a refused address opens nothing
     /// (the platform logs it), as `useOpenLink` shows nothing for a refused link.
     pub fn open(&self, raw: impl Into<String>) {
+        self.open_or_else(raw, || {});
+    }
+
+    /// [`Self::open`], calling `failed` when the policy refuses `raw` or the host fails to open
+    /// it, for a caller that reports either (`openDesktopUpdateReleaseNotes`).
+    pub fn open_or_else(&self, raw: impl Into<String>, failed: impl FnOnce() + 'static) {
         let raw = raw.into();
         // The string the policy validated (parsed and normalized) is the string opened; the
         // authored text is only the link's `href`, what is shown and copied.
         let Some(url) = (self.check)(&raw) else {
             log::warn!("Refused to open a link outside the app's policy");
+            failed();
             return;
         };
         let open = (self.open)(url);
         self.tasks.spawn(async move {
             if let Err(error) = open.await {
                 log::warn!("Could not open the link: {error}");
+                failed();
             }
         });
     }

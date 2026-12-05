@@ -251,9 +251,9 @@ fn release_notes_show_hostile_markdown_inertly() {
     app.wait_for("What's changed").expect("release notes");
     assert!(app.screen().shows("Update ready to download"));
     assert!(app.screen().shows("Changes in 1.1.0"));
-    // A web link the opener accepts is a link; the others leave their text and open nothing.
-    assert_eq!(app.screen().count("role:link[docs]"), Ok(1));
-    for inert in ["click", "passwd"] {
+    // Every link leaves its text and opens nothing, a web link too (`releaseNotes.ts`).
+    assert_eq!(app.screen().count("role:link"), Ok(0));
+    for inert in ["docs", "click", "passwd"] {
         assert_eq!(
             app.screen().count(&format!("role:link[{inert}]")),
             Ok(0),
@@ -305,16 +305,13 @@ fn release_notes_show_hostile_markdown_inertly() {
     assert!(app.screen().shows("View release on GitHub"));
 
     app.press("role:link[click]").ok();
-    app.press("role:link[docs]").expect("open docs");
+    app.press("role:link[docs]").ok();
     app.press("role:button[22 more changes on GitHub]")
         .expect("open the release");
     app.settle();
     assert_eq!(
         app.screen().opened_urls(),
-        [
-            "https://example.com/docs".to_owned(),
-            "https://github.com/pingdotgg/t3code/releases/tag/v1.2.0".to_owned()
-        ]
+        ["https://github.com/pingdotgg/t3code/releases/tag/v1.2.0".to_owned()]
     );
 }
 
