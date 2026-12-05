@@ -165,3 +165,18 @@ fn a_web_read_is_one_bounded_cookieless_get_that_refuses_pages_and_failures() {
     }
     assert_eq!(platform.http_requests().len(), before);
 }
+
+#[test]
+fn a_web_read_refuses_html_in_either_position_of_joined_content_types() {
+    let platform = FakePlatform::default();
+    let content_types = [
+        "text/html, image/png",
+        "image/png, text/html",
+        "image/png; setting=1, Text/HTML; charset=utf-8",
+    ];
+    let results = content_types.map(|content_type| {
+        platform.push_http(answer(200, Some(content_type), b"<html>"));
+        block_on(web_media_bytes(&platform, "https://a.example/a.png", 10))
+    });
+    assert_eq!(results, content_types.map(|_| Err(WEB_PAGE.to_owned())));
+}

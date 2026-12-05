@@ -126,10 +126,12 @@ pub async fn web_media_bytes(
     }
     let html = response.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("content-type")
-            && value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+            && value.split(',').any(|entry| {
+                entry
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+            })
     });
     if html {
         return Err(WEB_PAGE.to_owned());
