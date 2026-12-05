@@ -110,10 +110,14 @@ fn png_bytes() -> Vec<u8> {
 #[derive(Default)]
 struct AssetBytes {
     bytes: std::sync::Mutex<Option<Result<Vec<u8>, String>>>,
+    /// While set, every read waits forever (an action still running).
+    hang: std::sync::atomic::AtomicBool,
     reads: std::sync::Mutex<Vec<(t3_client::preview::media_bytes::MediaRead, usize)>>,
 }
 
 static ASSET_BYTES: std::sync::LazyLock<AssetBytes> = std::sync::LazyLock::new(Default::default);
+/// The tests that set [`ASSET_BYTES`] run one at a time.
+static ASSET_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The fake client's files service, over [`ASSET_BYTES`].
 struct AssetFiles;
@@ -156,6 +160,9 @@ impl t3_ui::screens::panel::files_tree::FilesService for AssetFiles {
         limit: usize,
     ) -> futures::future::LocalBoxFuture<'static, Result<Vec<u8>, String>> {
         ASSET_BYTES.reads.lock().expect("reads").push((read, limit));
+        if ASSET_BYTES.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(futures::future::pending());
+        }
         let answer = ASSET_BYTES
             .bytes
             .lock()
@@ -351,6 +358,8 @@ fn copy_image_refuses_what_is_not_a_bounded_still_raster() {
 
 #[test]
 fn an_asset_is_read_through_the_client_first_and_within_the_copy_bound() {
+    let _one = ASSET_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    ASSET_BYTES.reads.lock().expect("reads").clear();
     *ASSET_BYTES.bytes.lock().expect("bytes") = Some(Ok(png_bytes()));
     // The shown source is a web address; the asset is read instead.
     let mut app = start_action(Some("https://a.example/shown.png"), None, true);
@@ -380,4 +389,54 @@ fn an_asset_is_read_through_the_client_first_and_within_the_copy_bound() {
         suggested_names(&app).is_empty(),
         "no dialog for bytes never read"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_over_a_link_replaces_the_link_and_never_writes_through_it() {
+    let dir = save_folder("link");
+    let outside = save_folder("link-target");
+    std::fs::write(outside.join("secret"), b"keep").expect("target");
+    std::os::unix::fs::symlink(outside.join("secret"), dir.join("chosen.png")).expect("link");
+    let mut app = start_action(Some(&format!("data:image/png;base64,{PNG}")), None, false);
+    app.on_pick_save_path(Some(dir.join("chosen.png")))
+        .expect("fake dialog");
+    run(&mut app, "Save image");
+    app.wait_for("Download started").expect("saved");
+    assert_eq!(
+        std::fs::read(outside.join("secret")).expect("target"),
+        b"keep"
+    );
+    let saved = std::fs::symlink_metadata(dir.join("chosen.png")).expect("saved");
+    assert!(saved.file_type().is_file(), "a file, not the link");
+    assert_eq!(
+        std::fs::read(dir.join("chosen.png")).expect("file"),
+        png_bytes()
+    );
+    std::fs::remove_dir_all(dir).expect("clean");
+    std::fs::remove_dir_all(outside).expect("clean");
+}
+
+#[test]
+fn save_and_copy_wait_while_an_action_still_runs() {
+    let _one = ASSET_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    ASSET_BYTES
+        .hang
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut app = start_action(None, None, true);
+    run(&mut app, "Copy image");
+    app.wait_for("Copying image…").expect("running");
+    app.right_click("text:Screenshot").expect("reopen");
+    for item in ["Copy image", "Save image"] {
+        let pressed = app.press(&format!("role:menuitem[{item}]"));
+        assert!(
+            pressed
+                .as_ref()
+                .is_err_and(|error| error.contains("disabled")),
+            "{item}: {pressed:?}"
+        );
+    }
+    ASSET_BYTES
+        .hang
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 }
