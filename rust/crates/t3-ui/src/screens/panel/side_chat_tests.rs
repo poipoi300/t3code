@@ -133,6 +133,26 @@ fn workflow_update_keys(store: &ClientStore) {
             true
         });
     });
+    let store_for_reorder = store.clone();
+    on_key("ctrl+alt+f5", move |_| {
+        let environment = EnvironmentId("local".into());
+        let session = store_for_reorder.snapshot().environments[&environment].session;
+        store_for_reorder.update_shell(&environment, session, |shell| {
+            let shell = Rc::make_mut(shell.snapshot.as_mut().expect("shell"));
+            for thread in &mut shell.threads {
+                match thread.id.0.as_str() {
+                    "active-child" => {
+                        thread.created_at = WireDateTime("2025-01-01T00:00:00Z".into())
+                    }
+                    "second-child" => {
+                        thread.created_at = WireDateTime("2026-01-01T00:00:00Z".into())
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+    });
     let store_for_waiting = store.clone();
     on_key("ctrl+alt+f6", move |_| {
         edit_workflow_agents(&store_for_waiting, |agents| {
@@ -160,6 +180,7 @@ enum Scenario {
     DelayedWorkflowStop,
     Workflow,
     WorkflowPhases,
+    ManyAgents,
     PermissionShortcut,
     ProviderSubagentBar,
     ArchivedProviderSubagent,
@@ -442,6 +463,27 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
         child["lineage"] = json!({"rootThreadId":"fork","parentThreadId":"fork","relationshipToParent":"subagent"});
         rows["threads"].as_array_mut().expect("threads").push(child);
     }
+    let mut running_agents = Vec::new();
+    if props.case == ManyAgents {
+        for number in 1..=19 {
+            let child_id = format!("agent-child-{number:02}");
+            let title = format!("Active agent {number:02}");
+            let mut child = rows["threads"][1].clone();
+            child["id"] = json!(child_id);
+            child["title"] = json!(title);
+            child["status"] = json!("running");
+            child["lineage"] = json!({"rootThreadId":"fork","parentThreadId":"fork","relationshipToParent":"subagent"});
+            rows["threads"].as_array_mut().expect("threads").push(child);
+            let mut running = agent(false);
+            running["id"] = json!(format!("running-agent-{number:02}"));
+            running["childThreadId"] = json!(child_id);
+            running["title"] = json!(title);
+            running["status"] = json!("running");
+            running["startedAt"] = json!(NOW);
+            running["completedAt"] = Json::Null;
+            running_agents.push(running);
+        }
+    }
     local.set_shell(rows);
     let mut detail = projection("fork", "Fork", json!([]), json!([]));
     detail["thread"]["lineage"] = fork;
@@ -462,6 +504,10 @@ fn LineageFixture(props: FixtureProps) -> impl IntoElement {
     }
     detail["thread"]["delegatedFrom"] = linked;
     detail["subagents"] = json!([agent(false), agent(true)]);
+    detail["subagents"]
+        .as_array_mut()
+        .expect("agents")
+        .extend(running_agents);
     let mut run = sample(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/samples/OrchestrationV2Run.jsonl"
@@ -2974,6 +3020,70 @@ fn lane_38_open_relationship_card_updates_and_removes_with_its_child() {
         .expect("card removed");
     app.wait_for_gone("role:button[Review workflow]", WAIT)
         .expect("relationship removed");
+}
+
+#[test]
+fn relationship_card_follows_its_agent_across_a_reorder() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(WorkflowPhases);
+    app.press_key("ctrl+alt+f4").expect("add second workflow");
+    app.wait_for("role:button[Second workflow]")
+        .expect("second coordinator");
+    let row_order = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .filter(|text| matches!(*text, "Review workflow" | "Second workflow"))
+            .take(2)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row_order(&app), ["Review workflow", "Second workflow"]);
+    app.hover("role:button[Review workflow]")
+        .expect("hover first coordinator");
+    app.wait_for("id:subagent-hover-card >> label:Inspecting the changes")
+        .expect("initial progress");
+
+    app.press_key("ctrl+alt+f5")
+        .expect("move the newer workflow to the top");
+    assert_eq!(row_order(&app), ["Second workflow", "Review workflow"]);
+    app.press_key("ctrl+alt+f1")
+        .expect("update the first coordinator");
+
+    assert_eq!(app.screen().count("id:subagent-hover-card"), Ok(1));
+    assert_eq!(
+        app.screen()
+            .matches("id:subagent-hover-card >> label:Workflow progress updated"),
+        Ok(true)
+    );
+    assert_eq!(
+        app.screen()
+            .matches("id:subagent-hover-card >> label:Second workflow"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn active_agent_paging_shows_six_then_twelve_more_at_a_time() {
+    let _lock = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = start(ManyAgents);
+    let check_rows = |app: &Headless, shown| {
+        for number in 1..=19 {
+            let selector = format!("role:button[Active agent {number:02}]");
+            assert_eq!(
+                app.screen().matches(&selector),
+                Ok(number <= shown),
+                "{selector}"
+            );
+        }
+    };
+
+    check_rows(&app, 6);
+    app.press("role:button[Show 12 more]").expect("first page");
+    check_rows(&app, 18);
+    app.press("role:button[Show 1 more]").expect("last page");
+    check_rows(&app, 19);
+    assert_eq!(app.screen().matches("role:button[Show 1 more]"), Ok(false));
 }
 
 #[test]
