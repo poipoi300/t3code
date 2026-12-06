@@ -53,6 +53,55 @@ async fn capture_preserves_head_and_user_index_and_uses_exact_ref_identity() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_capture_writes_a_pack_instead_of_flushing_loose_blobs() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.write("base", "base\n")?;
+    repo.commit("initial").await?;
+    let index = repo.index()?;
+    for i in 0..128 {
+        repo.write(&format!("file-{i:03}"), format!("content {i}\n"))?;
+    }
+
+    let reference = checkpoint_ref("pack", 0);
+    let trace = repo.temp.path().join("capture-trace.jsonl");
+    let git = repo.git.clone().with_environment(
+        [(
+            "GIT_TRACE2_EVENT".into(),
+            Some(trace.as_os_str().to_owned()),
+        )]
+        .into(),
+    );
+    git.capture_checkpoint(&reference).await?;
+
+    let objects = repo.command(&["count-objects", "-v"]).await?;
+    assert!(objects.lines().any(|line| line == "count: 5"), "{objects}");
+    assert!(
+        objects.lines().any(|line| line == "in-pack: 128"),
+        "{objects}"
+    );
+    let flushes: u64 = std::fs::read_to_string(trace)?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| {
+            event["event"] == "counter"
+                && event["category"] == "fsync"
+                && event["name"] == "hardware-flush"
+        })
+        .filter_map(|event| event["count"].as_u64())
+        .sum();
+    assert!(flushes <= 8, "128 paths triggered {flushes} Git flushes");
+    assert_eq!(repo.index()?, index);
+    for i in 0..128 {
+        assert_eq!(
+            repo.show(&reference, &format!("file-{i:03}")).await?,
+            format!("content {i}\n")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn subdirectory_scope_preserves_outside_paths_and_index() -> TestResult {
     let repo = Repository::new().await?;
