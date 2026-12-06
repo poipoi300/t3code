@@ -86,6 +86,24 @@ fn an_outdated_server_updates_over_a_bare_socket_and_connects() {
     let mut update = h
         .runtime
         .update_outdated_server(&id(), "1.1.0".into(), Some("1.0.0".into()));
+    // A second control can press Update before the owned task first publishes Running.
+    let duplicate = h
+        .runtime
+        .clone()
+        .update_outdated_server(&id(), "1.1.0".into(), None);
+    assert!(matches!(
+        settled(&mut h.pool, duplicate),
+        Err(ClientError::Cancelled)
+    ));
+    let other = h.runtime.update_outdated_server(
+        &EnvironmentId("another-environment".into()),
+        "1.1.0".into(),
+        None,
+    );
+    assert!(matches!(
+        settled(&mut h.pool, other),
+        Err(ClientError::Unsupported(_))
+    ));
     h.pool.run_until_stalled();
     let state = h.runtime.server_updates().state(id()).snapshot().value;
     assert!(

@@ -25,6 +25,17 @@ pub enum OutdatedServer {
     Compatible { version: String },
 }
 
+struct PendingOutdatedUpdate {
+    pending: Rc<RefCell<BTreeSet<EnvironmentId>>>,
+    environment: EnvironmentId,
+}
+
+impl Drop for PendingOutdatedUpdate {
+    fn drop(&mut self) {
+        self.pending.borrow_mut().remove(&self.environment);
+    }
+}
+
 impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     /// Whether `environment`'s last connection was refused because its server is older than
     /// this client and can update itself (`entry.serverUpdateRequired`).
@@ -122,16 +133,27 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
     /// Updates an outdated host to `target_version` and starts it again
     /// (`updateOutdatedServer`). Answers the version it came back on. Progress and failure show
     /// in [`Self::server_updates`]'s state for `environment`, as for a connected update.
+    /// Another request for that environment is cancelled while an update is pending.
     pub fn update_outdated_server(
         &self,
         environment: &EnvironmentId,
         target_version: String,
         from_version: Option<String>,
     ) -> LocalBoxFuture<'static, Result<String, ClientError>> {
+        let pending = self.inner.pending_outdated_updates.clone();
+        if !pending.borrow_mut().insert(environment.clone()) {
+            return async { Err(ClientError::Cancelled) }.boxed_local();
+        }
+        let update = PendingOutdatedUpdate {
+            pending,
+            environment: environment.clone(),
+        };
         let this = self.clone();
         let environment = environment.clone();
         self.owned(
             async move {
+                // Keep the reservation with the operation across navigation between controls.
+                let _update = update;
                 if !this.server_update_required(&environment) {
                     return Err(ClientError::Unsupported("outdated server update"));
                 }

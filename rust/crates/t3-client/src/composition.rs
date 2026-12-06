@@ -57,7 +57,7 @@ use futures::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
@@ -233,6 +233,7 @@ struct Inner<P: Platform + Clone + 'static> {
     composer_models: Rc<crate::thread_views::composer::model_service::ComposerModelState>,
     composer_resumes: crate::thread_views::composer::resume::Resumes,
     composer_updates: crate::services::updates::ServerUpdateService,
+    pending_outdated_updates: Rc<RefCell<BTreeSet<EnvironmentId>>>,
     composer_update_dismissals: crate::thread_views::composer::banners::UpdateDismissals,
     composer_feedback: crate::thread_views::composer::banners::FeedbackStore,
     composer_stash: Rc<crate::thread_views::composer::stash_service::PromptStashState>,
@@ -464,6 +465,7 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 composer_models: Rc::default(),
                 composer_resumes: Default::default(),
                 composer_updates: Default::default(),
+                pending_outdated_updates: Rc::default(),
                 composer_update_dismissals: Rc::default(),
                 composer_feedback: Rc::default(),
                 composer_stash: Rc::default(),
