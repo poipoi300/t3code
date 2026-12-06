@@ -211,25 +211,47 @@ async fn filtered_path_batches_share_the_byte_budget_and_preserve_utf8_at_exact_
     repo.git
         .execute(&["commit", "-m", "old import"], options)
         .await?;
-    for n in 0..1600 {
+    // The long names put 88 paths in the first batch and the last path in the second.
+    let suffix = "x".repeat(232);
+    for n in 0..89 {
         repo.write(
-            &format!("authored/file-{n:04}-long-path-for-batching.txt"),
-            format!("{n}:{}\n", "é".repeat(6000)),
+            &format!("authored/file-{n:03}-{suffix}.txt"),
+            format!("{n}:{}\n", "é".repeat(32)),
         )?;
     }
     repo.git.capture_checkpoint(&to).await?;
-    let full = repo
-        .git
-        .filtered_checkpoint_diff(&from, &to, false, 30_000_000)
-        .await?;
-    assert!(full.len() > t3_git::DIFF_MAX_BYTES);
-    assert!(!full.contains("upstream.txt"));
-    assert!(full.contains("file-1599"));
-    let truncated = repo
-        .git
+    let trace = repo.temp.path().join("batch-trace.jsonl");
+    let traced = repo.git.clone().with_environment(
+        [(
+            "GIT_TRACE2_EVENT".into(),
+            Some(trace.as_os_str().to_owned()),
+        )]
+        .into(),
+    );
+    let full = traced
         .filtered_checkpoint_diff(&from, &to, false, t3_git::DIFF_MAX_BYTES)
         .await?;
-    assert_eq!(truncated, truncate_patch(&full, t3_git::DIFF_MAX_BYTES));
+    let batches = std::fs::read_to_string(&trace)?
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| {
+            event["event"] == "start"
+                && event["argv"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| arg == "--patch"))
+        })
+        .count();
+    assert_eq!(batches, 2);
+    assert!(!full.contains("upstream.txt"));
+    let last_line = "+88:";
+    let split = full.find(last_line).expect("patch from the second batch") + last_line.len() + 1;
+    assert!(!full.is_char_boundary(split));
+    let budget = split + t3_git::TRUNCATED_MARKER.len();
+    let truncated = repo
+        .git
+        .filtered_checkpoint_diff(&from, &to, false, budget)
+        .await?;
+    assert_eq!(truncated, truncate_patch(&full, budget));
     assert!(!truncated.contains('\u{fffd}'));
     assert!(truncated.ends_with(t3_git::TRUNCATED_MARKER));
     let exact = repo
