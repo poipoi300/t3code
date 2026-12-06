@@ -81,9 +81,27 @@ async fn large_capture_writes_a_pack_instead_of_flushing_loose_blobs() -> TestRe
         objects.lines().any(|line| line == "in-pack: 128"),
         "{objects}"
     );
-    let flushes: u64 = std::fs::read_to_string(trace)?
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(trace)?
         .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    // The effective (last) core.fsync names pack metadata instead of relying on Git's
+    // platform default to flush the index and reverse index.
+    let pack_fsync: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "start")
+        .filter_map(|event| event["argv"].as_array())
+        .filter(|argv| argv.iter().any(|arg| arg == "pack-objects"))
+        .map(|argv| {
+            argv.iter()
+                .filter_map(|arg| arg.as_str()?.strip_prefix("core.fsync="))
+                .next_back()
+                .is_some_and(|value| value.split(',').any(|part| part == "pack-metadata"))
+        })
+        .collect();
+    assert_eq!(pack_fsync, [true], "{events:?}");
+    let flushes: u64 = events
+        .iter()
         .filter(|event| {
             event["event"] == "counter"
                 && event["category"] == "fsync"
@@ -99,6 +117,484 @@ async fn large_capture_writes_a_pack_instead_of_flushing_loose_blobs() -> TestRe
             format!("content {i}\n")
         );
     }
+    Ok(())
+}
+
+/// Holds Git subcommands of a capture at a barrier so a test can act at an exact point.
+#[cfg(target_os = "linux")]
+mod staging {
+    use super::{Repository, TestResult};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+
+    pub fn real_git() -> Result<String, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new("which").arg("git").output()?;
+        Ok(String::from_utf8(output.stdout)?
+            .lines()
+            .next()
+            .ok_or("Git missing")?
+            .to_owned())
+    }
+
+    /// Runs `git` through the fixture, which waits before each subcommand named in
+    /// `before` (comma-separated).
+    pub async fn gated(
+        git: &t3_git::Git,
+        before: &str,
+    ) -> Result<(t3_git::Git, TcpListener), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let git = git
+            .clone()
+            .with_program(env!("CARGO_BIN_EXE_git-filter-fixture"))
+            .with_environment(
+                [
+                    (
+                        "T3_GIT_COMMAND_ADDRESS".into(),
+                        Some(listener.local_addr()?.to_string().into()),
+                    ),
+                    ("T3_GIT_COMMAND_BEFORE".into(), Some(before.into())),
+                    ("T3_REAL_GIT".into(), Some(real_git()?.into())),
+                ]
+                .into_iter()
+                .collect(),
+            );
+        Ok((git, listener))
+    }
+
+    /// Waits until the capture reaches its next barrier. `release` lets it continue.
+    pub async fn hold<T: std::fmt::Debug>(
+        listener: &TcpListener,
+        capture: &mut JoinHandle<T>,
+    ) -> Result<TcpStream, Box<dyn std::error::Error>> {
+        let (mut socket, _) = tokio::select! {
+            connection = listener.accept() => connection?,
+            result = &mut *capture => {
+                return Err(format!("capture finished before its barrier: {result:?}").into());
+            }
+        };
+        let mut ready = [0; 5];
+        socket.read_exact(&mut ready).await?;
+        assert_eq!(&ready, b"ready");
+        Ok(socket)
+    }
+
+    pub async fn release(mut socket: TcpStream) -> TestResult {
+        socket.write_all(b"x").await?;
+        Ok(())
+    }
+
+    /// Keep files and checkpoint staging directories in the shared pack directory.
+    pub fn leftovers(repo: &Repository) -> std::io::Result<Vec<String>> {
+        let mut names = std::fs::read_dir(repo.root().join(".git/objects/pack"))?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.retain(|name| name.ends_with(".keep") || name.starts_with("t3-checkpoint-objects-"));
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn keeps(repo: &Repository) -> std::io::Result<usize> {
+        Ok(leftovers(repo)?
+            .iter()
+            .filter(|name| name.ends_with(".keep"))
+            .count())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn checkpoints_never_publish_objects_removed_by_concurrent_maintenance() -> TestResult {
+    for before in ["commit-tree", "update-ref"] {
+        for (count, maintenance, must_capture) in [
+            (63, &["repack", "-a", "-d", "-q"][..], true),
+            (64, &["gc", "--quiet"][..], true),
+            (64, &["repack", "-a", "-d", "-q"][..], true),
+            // Pruning loose objects immediately is unsafe for every concurrent writer; the
+            // capture may fail, but it must not publish a broken checkpoint.
+            (64, &["gc", "--quiet", "--prune=now"][..], false),
+        ] {
+            let label = format!(
+                "{count} paths, `git {}` before {before}",
+                maintenance.join(" ")
+            );
+            let repo = Repository::new().await?;
+            repo.write("base", "base\n")?;
+            repo.commit("base").await?;
+            for i in 0..count {
+                repo.write(&format!("file-{i:03}"), format!("race {i}\n"))?;
+            }
+            let (git, gates) = staging::gated(&repo.git, before).await?;
+            let reference = checkpoint_ref("race", 0);
+            let target = reference.clone();
+            let mut capture = tokio::spawn(async move { git.capture_checkpoint(&target).await });
+            let gate = staging::hold(&gates, &mut capture).await?;
+            // Maintenance durability is not under test; its flushes only slow the test down.
+            repo.command(&[&["-c", "core.fsync=none"][..], maintenance].concat())
+                .await?;
+            staging::release(gate).await?;
+            let captured = capture.await?;
+            let published = repo
+                .command(&["rev-parse", "--verify", "--quiet", &reference])
+                .await
+                .is_ok();
+            assert_eq!(published, captured.is_ok(), "{label}: {captured:?}");
+            if must_capture {
+                captured.map_err(|error| format!("{label}: {error:?}"))?;
+            }
+            if published {
+                repo.command(&["fsck", "--no-dangling"])
+                    .await
+                    .map_err(|error| format!("{label}: published missing objects: {error:?}"))?;
+                for i in [0, count - 1] {
+                    assert_eq!(
+                        repo.show(&reference, &format!("file-{i:03}")).await?,
+                        format!("race {i}\n"),
+                        "{label}"
+                    );
+                }
+            }
+            assert_eq!(staging::leftovers(&repo)?, Vec::<String>::new(), "{label}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pack_keep_held_by_another_writer_is_awaited_adopted_or_respected() -> TestResult {
+    use std::io::Write;
+
+    const MARKER: &[u8] = b"t3code checkpoint capture\n";
+    for owner in ["live capture", "exited capture", "hand"] {
+        let repo = Repository::new().await?;
+        repo.write("base", "base\n")?;
+        repo.commit("base").await?;
+        for i in 0..64 {
+            repo.write(&format!("file-{i:03}"), format!("{owner} {i}\n"))?;
+        }
+        let (git, gates) = staging::gated(&repo.git, "pack-objects,update-ref").await?;
+        let reference = checkpoint_ref("kept", 0);
+        let target = reference.clone();
+        let mut capture = tokio::spawn(async move { git.capture_checkpoint(&target).await });
+        let pack_gate = staging::hold(&gates, &mut capture).await?;
+
+        // Name the pack the capture is about to write by packing its staged objects the same way.
+        let pack_dir = repo.root().join(".git/objects/pack");
+        let [stage] = staging::leftovers(&repo)?
+            .try_into()
+            .map_err(|names| format!("{owner}: one staging directory expected: {names:?}"))?;
+        let probe = repo.temp.path().join("probe");
+        std::fs::create_dir(&probe)?;
+        let name = repo
+            .git
+            .execute(
+                &[
+                    "pack-objects",
+                    "--local",
+                    "--revs",
+                    "--pack-loose-unreachable",
+                    "--keep-unreachable",
+                    "--non-empty",
+                    "--window=0",
+                    "--no-write-bitmap-index",
+                    probe.join("pack").to_str().ok_or("probe path")?,
+                ],
+                ExecuteOptions {
+                    env: [
+                        (
+                            "GIT_OBJECT_DIRECTORY".into(),
+                            Some(pack_dir.join(&stage).into_os_string()),
+                        ),
+                        (
+                            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                            Some(repo.root().join(".git/objects").into_os_string()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    stdin: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .stdout_text();
+        let name = name.trim();
+        let keep = pack_dir.join(format!("pack-{name}.keep"));
+        let mut planted = std::fs::File::create_new(&keep)?;
+        planted.write_all(if owner == "hand" {
+            b"by hand\n"
+        } else {
+            MARKER
+        })?;
+        // A running capture holds the lock on its keep; the kernel drops it when one exits.
+        let live = if owner == "live capture" {
+            planted.lock()?;
+            Some(planted)
+        } else {
+            None
+        };
+        staging::release(pack_gate).await?;
+
+        if let Some(live) = live {
+            let early = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                staging::hold(&gates, &mut capture),
+            )
+            .await;
+            assert!(
+                early.is_err(),
+                "the capture went on while a live capture owned its pack keep: {early:?}"
+            );
+            // That capture installed the identical pack meanwhile, then publishes its ref,
+            // removes its keep and exits.
+            for extension in ["pack", "rev", "idx"] {
+                let file = format!("pack-{name}.{extension}");
+                std::fs::hard_link(probe.join(&file), pack_dir.join(&file))?;
+            }
+            std::fs::remove_file(&keep)?;
+            drop(live);
+        }
+        let publish_gate = staging::hold(&gates, &mut capture).await?;
+        assert!(
+            keep.exists(),
+            "{owner}: the pack is unkept before its ref exists"
+        );
+        repo.command(&["repack", "-a", "-d", "-q"]).await?;
+        staging::release(publish_gate).await?;
+        capture
+            .await?
+            .map_err(|error| format!("{owner}: {error:?}"))?;
+        repo.command(&["fsck", "--no-dangling"])
+            .await
+            .map_err(|error| format!("{owner}: published missing objects: {error:?}"))?;
+        assert_eq!(
+            repo.show(&reference, "file-063").await?,
+            format!("{owner} 63\n")
+        );
+        assert_eq!(keep.exists(), owner == "hand", "{owner}");
+        assert_eq!(
+            staging::keeps(&repo)?,
+            usize::from(owner == "hand"),
+            "{owner}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_capture_installs_every_pack_that_user_settings_produce() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.command(&["config", "pack.packSizeLimit", "1m"])
+        .await?;
+    repo.command(&["config", "pack.writeReverseIndex", "false"])
+        .await?;
+    repo.write("base", "base\n")?;
+    repo.commit("base").await?;
+    // About 4 MiB that does not compress, so the size limit splits the pack.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for i in 0..64 {
+        let contents: Vec<u8> = (0..64 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        repo.write(&format!("noise-{i:03}"), contents)?;
+    }
+    let reference = checkpoint_ref("split", 0);
+    repo.git.capture_checkpoint(&reference).await?;
+    let packs: Vec<_> = std::fs::read_dir(repo.root().join(".git/objects/pack"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    let count = |suffix: &str| packs.iter().filter(|name| name.ends_with(suffix)).count();
+    assert!(count(".pack") > 1, "{packs:?}");
+    assert_eq!(count(".idx"), count(".pack"), "{packs:?}");
+    assert_eq!(count(".rev"), 0, "{packs:?}");
+    assert_eq!(staging::leftovers(&repo)?, Vec::<String>::new());
+    repo.command(&["fsck", "--no-dangling"]).await?;
+    assert_eq!(
+        repo.command(&["cat-file", "-s", &format!("{reference}:noise-063")])
+            .await?
+            .trim(),
+        "65536"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const INTERRUPTED_REPO: &str = "T3_GIT_TEST_INTERRUPTED_CAPTURE_REPO";
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_interrupted_capture_leaves_nothing_pinned() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.write("base", "base\n")?;
+    repo.commit("base").await?;
+    for i in 0..64 {
+        repo.write(&format!("file-{i:03}"), format!("interrupted {i}\n"))?;
+    }
+    // Keep files that T3 Code did not write are never removed.
+    let pack_dir = repo.root().join(".git/objects/pack");
+    let foreign = [
+        format!("pack-{}.keep", "0".repeat(40)),
+        format!("pack-{}.keep", "1".repeat(40)),
+    ];
+    std::fs::write(pack_dir.join(&foreign[0]), "")?;
+    std::fs::write(pack_dir.join(&foreign[1]), "kept by hand\n")?;
+    // A staging directory whose capture has not locked it and marked it as its own yet.
+    let unowned = "t3-checkpoint-objects-unowned".to_owned();
+    std::fs::create_dir(pack_dir.join(&unowned))?;
+    std::fs::write(pack_dir.join(&unowned).join("object"), "staged\n")?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let home = repo.temp.path().join("home");
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "interrupted_capture_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(INTERRUPTED_REPO, repo.root())
+        .env("T3_GIT_COMMAND_ADDRESS", listener.local_addr()?.to_string())
+        .env("T3_GIT_COMMAND_BEFORE", "update-ref")
+        .env("T3_REAL_GIT", staging::real_git()?)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("GIT_CONFIG_GLOBAL", home.join("no-global-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_secs(60), listener.accept()).await;
+    let Ok(Ok((mut gate, _))) = accepted else {
+        child.kill()?;
+        return Err(format!("the child capture never reached update-ref: {accepted:?}").into());
+    };
+    let mut ready = [0; 5];
+    tokio::io::AsyncReadExt::read_exact(&mut gate, &mut ready).await?;
+    let pinned = staging::leftovers(&repo)?;
+    assert_eq!(pinned.len(), 5, "{pinned:?}");
+
+    // While its owner runs, another capture leaves the keep and staging directory alone.
+    repo.write("later", "later\n")?;
+    repo.git
+        .capture_checkpoint(&checkpoint_ref("live", 0))
+        .await?;
+    assert_eq!(staging::leftovers(&repo)?, pinned);
+
+    child.kill()?;
+    child.wait()?;
+    drop(gate);
+    repo.git
+        .capture_checkpoint(&checkpoint_ref("after", 0))
+        .await?;
+    let mut expected = foreign.to_vec();
+    expected.push(unowned);
+    expected.sort();
+    assert_eq!(staging::leftovers(&repo)?, expected);
+    assert!(
+        repo.command(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &checkpoint_ref("interrupted", 0)
+        ])
+        .await
+        .is_err()
+    );
+    repo.command(&["fsck", "--no-dangling"]).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run as the child process of an_interrupted_capture_leaves_nothing_pinned"]
+async fn interrupted_capture_child() -> TestResult {
+    let Some(root) = std::env::var_os(INTERRUPTED_REPO) else {
+        return Ok(());
+    };
+    // The parent kills this process while the fixture holds update-ref.
+    t3_git::Git::new(std::path::PathBuf::from(root))
+        .with_program(env!("CARGO_BIN_EXE_git-filter-fixture"))
+        .capture_checkpoint(&checkpoint_ref("interrupted", 0))
+        .await?;
+    Err("the interrupted capture finished".into())
+}
+
+/// Run under the libc sync tracer (r1/m2-borrowed-sync.sh) to count the pack directory
+/// flush in the second capture, whose new paths only reuse blobs from an installed pack.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn capture_of_already_packed_blobs_publishes_after_a_pack_directory_flush() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.write("base", "base\n")?;
+    repo.commit("base").await?;
+    for i in 0..64 {
+        repo.write(&format!("file-{i:03}"), format!("borrowed {i}\n"))?;
+    }
+    repo.git
+        .capture_checkpoint(&checkpoint_ref("packed", 0))
+        .await?;
+    // Marks the trace between the two captures.
+    std::fs::File::create(repo.temp.path().join("borrowed-capture-starts"))?.sync_all()?;
+    for i in 0..64 {
+        repo.write(&format!("copy-{i:03}"), format!("borrowed {i}\n"))?;
+    }
+    let reference = checkpoint_ref("borrowed", 0);
+    repo.git.capture_checkpoint(&reference).await?;
+    let objects = repo.command(&["count-objects", "-v"]).await?;
+    assert!(objects.lines().any(|line| line == "packs: 1"), "{objects}");
+    assert_eq!(repo.show(&reference, "copy-063").await?, "borrowed 63\n");
+    repo.command(&["fsck", "--no-dangling"]).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn planted_repository_is_refused_before_any_staging_probe() -> TestResult {
+    let repo = Repository::new().await?;
+    repo.write("pkg/base", "base\n")?;
+    repo.commit("real").await?;
+    let scope = repo.git.at(repo.root().join("pkg"));
+    let _binding = scope.bind_repository().await?.ok_or("unbound scope")?;
+    scope
+        .execute(&["init", "--initial-branch=planted"], Default::default())
+        .await?;
+    let marker = repo.temp.path().join("planted-filter-ran");
+    scope
+        .execute(
+            &[
+                "config",
+                "filter.plant.clean",
+                &format!("sh -c 'touch \"$1\"; cat' plant '{}'", marker.display()),
+            ],
+            Default::default(),
+        )
+        .await?;
+    std::fs::write(scope.cwd().join(".gitattributes"), "* filter=plant\n")?;
+    for i in 0..70 {
+        std::fs::write(scope.cwd().join(format!("f-{i:03}")), format!("p {i}\n"))?;
+    }
+    let result = scope
+        .capture_checkpoint(&checkpoint_ref("planted", 0))
+        .await;
+    assert!(
+        matches!(result, Err(GitError::RepositoryChanged { .. })),
+        "{result:?}"
+    );
+    assert!(!marker.exists(), "the planted repository's filter ran");
+    let planted = scope.cwd().join(".git/objects/pack");
+    assert_eq!(std::fs::read_dir(planted)?.count(), 0);
     Ok(())
 }
 

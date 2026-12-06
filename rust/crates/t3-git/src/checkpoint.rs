@@ -1,4 +1,7 @@
 use crate::{ExecuteOptions, Git, GitError, OutputMode, env};
+
+#[cfg(target_os = "linux")]
+mod pack;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
@@ -82,13 +85,6 @@ struct CaptureRepository {
     head_oid: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
-struct CheckpointBlobStage {
-    _directory: tempfile::TempDir,
-    pack_dir: PathBuf,
-    env: Environment,
-}
-
 #[derive(Default)]
 struct IndexScan {
     pending: Vec<u8>,
@@ -166,117 +162,6 @@ impl IndexScan {
 }
 
 impl Git {
-    #[cfg(target_os = "linux")]
-    async fn checkpoint_blob_stage(
-        &self,
-        repository: &CaptureRepository,
-        config: &[&str],
-        add: &[&str],
-        commit_env: &Environment,
-    ) -> Result<Option<CheckpointBlobStage>, GitError> {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-        const PACK_MIN_PATHS: usize = 64;
-        if ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]
-            .into_iter()
-            .any(|key| {
-                self.environment
-                    .get(std::ffi::OsStr::new(key))
-                    .is_some_and(Option::is_some)
-            })
-        {
-            return Ok(None);
-        }
-        let mut probe = config.to_vec();
-        probe.extend(["add", "--dry-run"]);
-        probe.extend_from_slice(&add[1..]);
-        let planned = self
-            .execute(
-                &probe,
-                ExecuteOptions {
-                    capture: true,
-                    allow_nonzero: true,
-                    env: commit_env.clone(),
-                    max_output_bytes: 16 * 1024,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        if planned.code != Some(0)
-            || (!planned.stdout_truncated
-                && planned
-                    .stdout
-                    .split(|&byte| byte == b'\n')
-                    .filter(|line| line.starts_with(b"add '"))
-                    .take(PACK_MIN_PATHS)
-                    .count()
-                    < PACK_MIN_PATHS)
-        {
-            return Ok(None);
-        }
-
-        let objects = repository.common.join("objects");
-        let pack_dir = objects.join("pack");
-        // Git renames its temporary pack and indexes into the live object store.
-        let Ok(directory) = tempfile::Builder::new()
-            .prefix("t3-checkpoint-objects-")
-            .tempdir_in(&pack_dir)
-        else {
-            return Ok(None);
-        };
-        let mut alternate = vec![b'"'];
-        for &byte in objects.as_os_str().as_bytes() {
-            if matches!(byte, b'"' | b'\\') {
-                alternate.push(b'\\');
-            }
-            alternate.push(byte);
-        }
-        alternate.push(b'"');
-        let mut env = commit_env.clone();
-        env.insert(
-            "GIT_OBJECT_DIRECTORY".into(),
-            Some(directory.path().as_os_str().to_owned()),
-        );
-        env.insert(
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
-            Some(std::ffi::OsString::from_vec(alternate)),
-        );
-        Ok(Some(CheckpointBlobStage {
-            _directory: directory,
-            pack_dir,
-            env,
-        }))
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn publish_checkpoint_blobs(&self, stage: &CheckpointBlobStage) -> Result<(), GitError> {
-        let mut args = durable_write();
-        let base = stage.pack_dir.join("pack");
-        args.extend([
-            "pack-objects",
-            "--local",
-            "--revs",
-            "--pack-loose-unreachable",
-            "--keep-unreachable",
-            "--non-empty",
-            "--window=0",
-            "--no-write-bitmap-index",
-            base.to_str()
-                .ok_or_else(|| GitError::InvalidOutput("checkpoint pack path encoding".into()))?,
-        ]);
-        let packed = self
-            .capture_execute(&args, &stage.env, Some(Vec::new()))
-            .await?;
-        if !packed.stdout.is_empty() {
-            // Persist the installed names before write-tree can use these objects.
-            tokio::fs::File::open(&stage.pack_dir)
-                .await?
-                .sync_all()
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn capture_execute(
         &self,
         args: &[&str],
@@ -734,7 +619,7 @@ impl Git {
         add.extend(["--", "."]);
         #[cfg(target_os = "linux")]
         let blob_stage = self
-            .checkpoint_blob_stage(&repository, &stage_args, &add, &commit_env)
+            .checkpoint_blob_stage(&repository.common, &stage_args, &add, &commit_env)
             .await?;
         let stage_env = &commit_env;
         #[cfg(target_os = "linux")]
@@ -819,10 +704,13 @@ impl Git {
                 result?;
             }
         }
+        // The keeps protect the installed pack from concurrent repacks until the ref below
+        // makes its objects reachable.
         #[cfg(target_os = "linux")]
-        if let Some(stage) = blob_stage {
-            self.publish_checkpoint_blobs(&stage).await?;
-        }
+        let installed = match &blob_stage {
+            Some(stage) => Some(self.install_checkpoint_pack(stage).await?),
+            None => None,
+        };
         let mut args = INDEX_CONFIG.to_vec();
         args.extend(durable_write());
         args.push("write-tree");
@@ -877,6 +765,8 @@ impl Git {
         args.extend(["update-ref", "--no-deref", checkpoint_ref, commit]);
         self.capture_execute(&args, &Environment::new(), None)
             .await?;
+        #[cfg(target_os = "linux")]
+        drop((installed, blob_stage));
         Ok(())
     }
 
