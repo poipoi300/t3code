@@ -687,7 +687,7 @@ fn pickers_flow(window: (f32, f32)) {
     app.wait(Duration::from_millis(300)).expect("debounce");
     app.wait_for("octocat").expect("hosted author result");
     app.press("octocat").expect("select author");
-    app.wait_for_gone("role:menu", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menu")
         .expect("author selection closes Filters");
 
     app.press("role:button[Filters]").expect("reopen filters");
@@ -704,12 +704,12 @@ fn pickers_flow(window: (f32, f32)) {
         app.screen().texts()
     );
     app.press_key("Escape").expect("close labels submenu");
-    app.wait_for_gone("label:Search labels", nsh_testing::WAIT)
+    app.wait_for_gone_default("label:Search labels")
         .expect("labels submenu closed");
     app.press("Host")
         .expect("host submenu remains directly reachable");
     app.press("GitLab").expect("select host");
-    app.wait_for_gone("role:menu", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menu")
         .expect("host selection closes Filters");
 
     app.press("role:button[Filters]").expect("reopen filters");
@@ -717,7 +717,7 @@ fn pickers_flow(window: (f32, f32)) {
         .expect("filters opened");
     app.press("Server").expect("open server submenu");
     app.press("Fake host >> nth=0").expect("select server");
-    app.wait_for_gone("role:menu", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menu")
         .expect("server selection closes Filters");
 
     app.press("role:button[Filters]").expect("reopen filters");

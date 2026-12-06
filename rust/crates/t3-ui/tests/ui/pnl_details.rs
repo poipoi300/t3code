@@ -704,7 +704,7 @@ fn a_saved_script_becomes_the_run_control_and_closes_the_dialog() {
     app.press("role:button[Save action]").expect("save");
     app.wait_for("role:button[Run Dev]")
         .expect("primary script row");
-    app.wait_for_gone("Add Action", nsh_testing::WAIT)
+    app.wait_for_gone_default("Add Action")
         .expect("a successful save closes the dialog");
     app.press("role:button[Run Dev]").expect("run");
     app.wait_for("text:ran:added")
@@ -795,7 +795,7 @@ fn a_menu_choice_of_editor_answered_after_the_menu_closed_still_settles() {
     app.press("role:button[Hold replies]").expect("hold");
     app.press("role:button[Choose editor]").expect("menu");
     app.press("role:menuitem[Zed]").expect("choose Zed");
-    app.wait_for_gone("role:menuitem[Zed]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Zed]")
         .expect("menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("text:settled:preferred:Zed")
@@ -812,7 +812,7 @@ fn a_delete_answered_after_its_dialogs_closed_still_settles() {
     app.wait_for("This action cannot be undone.")
         .expect("confirmation");
     app.press("role:button[Delete action]").expect("confirm");
-    app.wait_for_gone("This action cannot be undone.", nsh_testing::WAIT)
+    app.wait_for_gone_default("This action cannot be undone.")
         .expect("dialogs closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("text:settled:deleted:test")
@@ -827,7 +827,7 @@ fn an_import_refused_after_the_menu_closed_still_reopens_the_editor() {
     app.press("role:button[Choose project action]")
         .expect("actions menu");
     app.press("role:menuitem[Lint]").expect("import");
-    app.wait_for_gone("role:menuitem[Lint]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Lint]")
         .expect("menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("text:settled:imported:Lint")
@@ -843,7 +843,7 @@ fn a_reset_answered_after_the_menu_closed_still_settles() {
     app.press("role:button[Hold replies]").expect("hold");
     app.press("role:button[Choose what to show]").expect("menu");
     app.press("role:menuitem[Reset to default]").expect("reset");
-    app.wait_for_gone("role:menuitem[Reset to default]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Reset to default]")
         .expect("menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("text:settled:reset")
@@ -856,7 +856,7 @@ fn a_run_from_the_menu_answered_after_it_closed_still_settles() {
     app.press("role:button[Hold replies]").expect("hold");
     app.press("role:button[Script actions]").expect("menu");
     app.press("role:menuitem[Test]").expect("run");
-    app.wait_for_gone("role:menuitem[Test]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Test]")
         .expect("menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("text:settled:ran:test")

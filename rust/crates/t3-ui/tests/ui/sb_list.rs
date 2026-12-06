@@ -341,7 +341,7 @@ fn lane_33_sidebar_drop_shows_typescript_notices() {
         nsh_core::EventKind::FileDragLeave,
         nsh_core::EventPayload::None,
     );
-    app.wait_for_gone("Drop folders to add projects", nsh_testing::WAIT)
+    app.wait_for_gone_default("Drop folders to add projects")
         .expect("leave clears overlay");
     app.drop_files(
         "id:sidebar-folder-drop",
@@ -543,7 +543,7 @@ fn lane_33_draft_block_discards_with_undo() {
     app.hover("id:sidebar-draft-row")
         .expect("show discard action");
     app.press("role:button[Discard draft]").expect("discard");
-    app.wait_for_gone("id:sidebar-draft-row", nsh_testing::WAIT)
+    app.wait_for_gone_default("id:sidebar-draft-row")
         .expect("removed row");
     app.wait_for("Discarded,").expect("TS compact confirmation");
     app.press("role:button[Undo]").expect("undo discard");
@@ -577,7 +577,7 @@ fn lane_33_draft_block_follows_the_mounted_project_filter() {
         .expect("open project selector");
     app.press("role:menuitem[Other project]")
         .expect("scope to the other project");
-    app.wait_for_gone("text:Draft prompt", nsh_testing::WAIT)
+    app.wait_for_gone_default("text:Draft prompt")
         .expect("excluded draft is removed by the mounted project filter");
     assert!(app.screen().shows("Out-of-scope draft"));
 }

@@ -9,7 +9,7 @@ extern crate self as nsh_testing;
 #[path = "ui/headless.rs"]
 mod headless;
 
-pub use headless::{Headless, WAIT};
+pub use headless::Headless;
 pub use upstream_nsh_testing::{LayoutNode, Screen};
 
 #[path = "ui/chk_1.rs"]

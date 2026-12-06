@@ -606,7 +606,7 @@ fn a_git_action_from_the_menu_answered_after_the_menu_closed_still_finishes() {
     app.press("role:button[Hold replies]").expect("hold");
     app.press("role:button[Git action options]").expect("menu");
     app.press("role:menuitem[Push]").expect("menu item");
-    app.wait_for_gone("role:menuitem[Push]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Push]")
         .expect("the menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("Pushed")
@@ -657,7 +657,7 @@ fn VanishingLink() -> impl IntoElement {
 fn a_link_opened_from_a_control_that_closes_in_its_handler_still_opens() {
     let mut app = start(DESKTOP, Root::of::<VanishingLink>());
     app.press("role:button[Open and close]").expect("open");
-    app.wait_for_gone("role:button[Open and close]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Open and close]")
         .expect("the control went in its own handler");
     assert_eq!(
         opened_after_settling(&mut app),

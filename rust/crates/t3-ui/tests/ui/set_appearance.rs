@@ -108,11 +108,9 @@ fn review_appearance_ignores_a_device_preference_loaded_after_a_local_choice() {
             .expect("choose dark while the saved mode is loading");
         app.press_key("ctrl+shift+e")
             .expect("finish loading the old light mode");
-        app.wait_until(
-            "dark choice survives the delayed read",
-            nsh_testing::WAIT,
-            |screen| screen.selected(dark) == Ok(true),
-        )
+        app.wait_until_default("dark choice survives the delayed read", |screen| {
+            screen.selected(dark) == Ok(true)
+        })
         .expect("dark mode");
     }
 }
@@ -172,15 +170,11 @@ fn review_worktree_retention_hides_before_the_server_replies_and_restores_on_fai
             .expect("sent null");
         app.press_key("ctrl+shift+e")
             .expect("server rejects update");
-        app.wait_until(
-            "server rejection restores the value",
-            nsh_testing::WAIT,
-            |screen| {
-                screen
-                    .accessibility_state(toggle)
-                    .is_ok_and(|state| state.checked == Some(Checked::True))
-            },
-        )
+        app.wait_until_default("server rejection restores the value", |screen| {
+            screen
+                .accessibility_state(toggle)
+                .is_ok_and(|state| state.checked == Some(Checked::True))
+        })
         .expect("retention restored on failure");
     }
 }
@@ -398,12 +392,12 @@ fn themes_editor_preserves_its_draft_when_another_route_is_opened() {
         app.press("role:button[Minimize the theme editor]")
             .expect("minimize pending save");
         app.press("role:button[Close]").expect("close Settings");
-        app.wait_for_gone("id:settings-page-content", nsh_testing::WAIT)
+        app.wait_for_gone_default("id:settings-page-content")
             .expect("back in the shell");
         app.wait_for("role:button[Expand the theme editor]")
             .expect("root host retained the editor");
         app.press_key("ctrl+shift+k").expect("let the save finish");
-        app.wait_for_gone("id:theme-editor-panel", nsh_testing::WAIT)
+        app.wait_for_gone_default("id:theme-editor-panel")
             .expect("saved editor closed in its new host");
     }
 }

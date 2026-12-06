@@ -529,7 +529,7 @@ fn renaming_a_row_sends_the_new_title() {
     app.type_text("label:Thread title", "Renamed row")
         .expect("edit title");
     app.press_key("enter").expect("commit the rename");
-    app.wait_for_gone("label:Thread title", nsh_testing::WAIT)
+    app.wait_for_gone_default("label:Thread title")
         .expect("the input closed");
     app.press("id:read-server").expect("read the server");
     app.wait_for("Dispatches 1")
@@ -551,7 +551,7 @@ fn a_row_menu_action_reaches_the_server_after_the_menu_closed() {
         .expect("open the row menu");
     app.press("role:menuitem[Mark unread]")
         .expect("mark unread");
-    app.wait_for_gone("role:menuitem[Mark unread]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Mark unread]")
         .expect("menu closed");
     app.press("id:read-server").expect("read the server");
     app.wait_for("Dispatches 1")
@@ -566,7 +566,7 @@ fn a_row_menu_action_refused_after_the_menu_closed_still_reports_the_failure() {
         .expect("open the row menu");
     app.press("role:menuitem[Mark unread]")
         .expect("mark unread");
-    app.wait_for_gone("role:menuitem[Mark unread]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menuitem[Mark unread]")
         .expect("menu closed");
     app.press("role:button[Release replies]").expect("answer");
     app.settle();
@@ -599,7 +599,7 @@ fn lane_33_thread_hover_card_shows_the_environment_mark() {
     app.wait_for("role:image[Linux/WSL]").expect("Linux mark");
     assert!(app.screen().shows("Linux host"));
     app.press_key("escape").expect("dismiss detail");
-    app.wait_for_gone("id:sidebar-thread-hover-card", nsh_testing::WAIT)
+    app.wait_for_gone_default("id:sidebar-thread-hover-card")
         .expect("detail closed");
 }
 

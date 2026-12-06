@@ -1232,7 +1232,7 @@ fn interrupted_profile_data_actions_dismiss_the_confirmation() {
             app.wait_for("Connection or selection changed. Review and try again.")
                 .expect("session refusal");
         }
-        app.wait_for_gone("role:alertdialog", nsh_testing::WAIT)
+        app.wait_for_gone_default("role:alertdialog")
             .expect("dismiss stale confirmation");
     }
 }

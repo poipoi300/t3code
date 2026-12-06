@@ -774,7 +774,7 @@ fn a_saved_range_comment_has_only_delete() {
     assert!(!app.screen().matches("role:button[Edit comment]").unwrap());
     assert!(!app.screen().matches("role:button[Save comment]").unwrap());
     app.press("role:button[Delete comment]").expect("delete it");
-    app.wait_for_gone("Original range note", nsh_testing::WAIT)
+    app.wait_for_gone_default("Original range note")
         .expect("comment removed");
 }
 

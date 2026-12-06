@@ -820,7 +820,7 @@ fn a_project_choice_answered_after_the_picker_closed_still_reports() {
             .expect("choose another project");
         app.wait_for("Requests started: 1")
             .expect("the choice reached the client");
-        app.wait_for_gone("role:button[Second project]", nsh_testing::WAIT)
+        app.wait_for_gone_default("role:button[Second project]")
             .expect("the picker closed");
         app.type_text("id:composer-editor", "typed while pending")
             .expect("type in the draft");

@@ -53,7 +53,7 @@ fn the_page_shows_the_web_sections_and_restore_lists_what_changed() {
     app.press("role:switch[Confirm thread deletion]")
         .expect("toggle");
     app.wait_for("delete=false").expect("saved");
-    app.wait_until("restore enabled", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("restore enabled", |screen| {
         screen
             .enabled("role:button[Restore device defaults]")
             .unwrap_or(false)

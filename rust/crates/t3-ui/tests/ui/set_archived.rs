@@ -15,7 +15,7 @@ fn groups_archives_and_restores_or_deletes_with_confirmation() {
     app.wait_for("Older archive").expect("both archived rows");
     app.press("role:button[Unarchive Newer archive]")
         .expect("restore");
-    app.wait_for_gone("Newer archive", nsh_testing::WAIT)
+    app.wait_for_gone_default("Newer archive")
         .expect("restored from archived list");
     app.press("role:button[Delete Older archive]")
         .expect("ask to delete");
@@ -105,7 +105,7 @@ fn project_scope_filters_archives() {
         .expect("open project scope");
     app.press("role:menuitemradio[Other project]")
         .expect("select second project");
-    app.wait_for_gone("Newer archive", nsh_testing::WAIT)
+    app.wait_for_gone_default("Newer archive")
         .expect("first project is out of scope");
     app.wait_for("Older archive")
         .expect("selected project still visible");
@@ -157,7 +157,7 @@ fn archived_delete_cancels_when_live_shell_restores_the_thread() {
         .expect("open confirmation");
     app.press_key("ctrl+shift+r")
         .expect("restore outside the archive panel");
-    app.wait_for_gone("role:button[Delete Older archive]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Delete Older archive]")
         .expect("restored thread disappears from the archive");
     app.wait_for("Newer archive")
         .expect("unrelated archived row remains");

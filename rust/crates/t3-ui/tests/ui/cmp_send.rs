@@ -250,6 +250,26 @@ fn stopping_retries_after_ten_seconds_but_permission_and_a_missing_id_do_not_res
 }
 
 #[test]
+fn default_selector_wait_stops_before_the_ten_second_retry() {
+    const STOP: &str = "role:button[Stop generation]";
+
+    let mut app = start(DESKTOP, Mode::Resume);
+    app.press(STOP).expect("stop");
+    assert_disabled(&mut app, "role:button[Stopping]");
+    let before = app.clock().now();
+
+    let error = app
+        .wait_for(STOP)
+        .expect_err("the ten-second retry must exceed the default manual-clock wait");
+    assert!(error.contains("never happened in 5000 ms"), "{error}");
+    assert_eq!(app.clock().now() - before, Duration::from_secs(5));
+
+    app.fast_forward(Duration::from_secs(5))
+        .expect("advance to the retry");
+    app.wait_for(STOP).expect("retry is available");
+}
+
+#[test]
 fn queue_and_steer_dispatch_the_clients_mode_and_busy_disconnected_actions_are_inert() {
     for window in [DESKTOP, PHONE] {
         let mut app = start(window, Mode::Draft);

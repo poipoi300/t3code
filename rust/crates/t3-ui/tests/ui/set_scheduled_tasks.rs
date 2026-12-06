@@ -1044,7 +1044,7 @@ fn list_edit_disable_enable_run_and_delete() {
     app.type_text("label:Title", "Edited summary")
         .expect("edit title");
     app.press("role:button[Save task]").expect("save the task");
-    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Save task]")
         .expect("editor closes on success");
     app.press_key("ctrl+shift+y").expect("publish edit");
     app.wait_for("Edited summary").expect("live edit");
@@ -1073,7 +1073,7 @@ fn list_edit_disable_enable_run_and_delete() {
     );
     assert!(run.is_empty());
     assert!(delete.is_empty());
-    app.wait_for_gone("role:button[Confirm]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Confirm]")
         .expect("cancel dismisses confirmation");
     app.press("role:button[Run now Edited summary]")
         .expect("request the run again");
@@ -1228,7 +1228,7 @@ fn narrowing_multi_environment_scope_cancels_a_pending_delete() {
         .expect("request deletion");
     app.press_key("ctrl+shift+r")
         .expect("scope to the primary environment");
-    app.wait_for_gone("Remote summary", nsh_testing::WAIT)
+    app.wait_for_gone_default("Remote summary")
         .expect("remote tasks out of scope");
     app.wait_for("Daily summary")
         .expect("the task itself still matches");
@@ -1992,11 +1992,9 @@ fn enter_clock_digits(app: &mut Headless, [first, second]: [&str; 2], after_firs
     app.press_key(first).expect("enter first clock digit");
     // The segmented field reformats the native input after a digit. Wait
     // for that correction so the next key edits the current text.
-    app.wait_until(
-        "clock reformats the first digit",
-        nsh_testing::WAIT,
-        |screen| screen.input_text("label:Run time") == Ok(Some(after_first)),
-    )
+    app.wait_until_default("clock reformats the first digit", |screen| {
+        screen.input_text("label:Run time") == Ok(Some(after_first))
+    })
     .expect("the first clock digit is displayed");
     app.press_key(second).expect("enter second clock digit");
 }
@@ -2077,7 +2075,7 @@ fn a_second_minute_digit_typed_before_the_correction_lands_keeps_both_digits() {
             count: 2,
         },
     );
-    app.wait_until("corrected time", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("corrected time", |screen| {
         screen.input_text("label:Run time") == Ok(Some("01:35"))
     })
     .expect("both digits reached the clock");
@@ -2269,23 +2267,19 @@ fn thread_automations_show_the_full_schedule_on_hover() {
     let mut app = thread_panel(Case::ThreadTooltip, crate::support::DESKTOP);
     app.hover("text:Daily summary")
         .expect("hover automation summary");
-    app.wait_until(
-        "full title and schedule in the tooltip",
-        nsh_testing::WAIT,
-        |screen| {
-            let texts = screen.texts();
-            texts
+    app.wait_until_default("full title and schedule in the tooltip", |screen| {
+        let texts = screen.texts();
+        texts
+            .iter()
+            .filter(|text| **text == "Daily summary")
+            .count()
+            == 2
+            && texts
                 .iter()
-                .filter(|text| **text == "Daily summary")
+                .filter(|text| **text == "Every 15 min · Not scheduled")
                 .count()
-                == 2
-                && texts
-                    .iter()
-                    .filter(|text| **text == "Every 15 min · Not scheduled")
-                    .count()
-                    >= 2
-        },
-    )
+                >= 2
+    })
     .expect("show the untruncated summary");
 }
 
@@ -2318,7 +2312,7 @@ fn thread_automations_create_from_compact_details_with_a_fixed_destination() {
     app.press("role:option[One thread, fresh session each run]")
         .expect("choose fresh session in the fixed thread");
     fill_and_save_new_task(&mut app);
-    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Save task]")
         .expect("new task saved");
     let [saves, _, _, _, _] = read_calls(&mut app);
     assert_eq!(saves.len(), 1);
@@ -2344,7 +2338,7 @@ fn fill_and_save_new_task(app: &mut Headless) {
 
 fn assert_create_acknowledgement(app: &mut Headless) {
     create_thread_task(app);
-    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Save task]")
         .expect("acknowledged create closes the draft even after the transport drops");
     assert!(!app.screen().shows(SESSION_CHANGED));
     assert!(!app.screen().shows(UNKNOWN_DELIVERY));
@@ -2368,7 +2362,7 @@ fn thread_automations_edit_toggle_run_and_delete() {
     app.type_text("label:Title", "Edited summary")
         .expect("edit title");
     app.press("role:button[Save task]").expect("save edit");
-    app.wait_for_gone("role:button[Save task]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Save task]")
         .expect("editor closed");
     app.press_key("ctrl+shift+y").expect("publish edit");
     app.wait_for("Edited summary").expect("live edit");
@@ -2390,7 +2384,7 @@ fn thread_automations_edit_toggle_run_and_delete() {
         .expect("request deletion");
     app.press("role:button[Confirm]").expect("confirm deletion");
     app.press_key("ctrl+shift+y").expect("publish deletion");
-    app.wait_for_gone("Edited summary", nsh_testing::WAIT)
+    app.wait_for_gone_default("Edited summary")
         .expect("live deletion");
 
     let [saves, enabled, runs, deletes, _] = read_calls(&mut app);
@@ -2504,7 +2498,7 @@ fn thread_automations_refuse_to_delete_a_task_moved_to_another_thread() {
     open_thread_delete_confirmation(&mut app);
     app.press_key("ctrl+shift+y")
         .expect("move task in the same session");
-    app.wait_for_gone("role:button[Edit Daily summary]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Edit Daily summary]")
         .expect("moved task left the list");
     app.press("role:button[Confirm]")
         .expect("try to confirm deletion");
@@ -2517,7 +2511,7 @@ fn thread_automations_close_the_delete_confirmation_on_thread_switch() {
     let mut app = thread_panel(Case::ThreadPanel, crate::support::DESKTOP);
     open_thread_delete_confirmation(&mut app);
     switch_to_beta(&mut app);
-    app.wait_for_gone("role:button[Confirm]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Confirm]")
         .expect("Alpha confirmation closed");
     assert!(read_calls(&mut app)[3].is_empty());
 }
@@ -2530,7 +2524,7 @@ fn thread_automations_close_the_delete_confirmation_on_compact_navigation() {
         .expect("push a route over Alpha");
     app.wait_for("Compact route above Alpha")
         .expect("new route is active");
-    app.wait_for_gone("role:button[Confirm]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:button[Confirm]")
         .expect("covered thread's confirmation closed");
     assert!(read_calls(&mut app)[3].is_empty());
     app.press_key("ctrl+shift+b").expect("back to Alpha");

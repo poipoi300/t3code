@@ -136,7 +136,7 @@ fn shows_detail(window: (f32, f32)) {
     app.press("role:button[Back to pull requests]")
         .expect("close detail");
     app.wait_for("List title").expect("return to list");
-    app.wait_for_gone("Selected detail from host", nsh_testing::WAIT)
+    app.wait_for_gone_default("Selected detail from host")
         .expect("detail sheet closed");
     app.press("role:button[Open pull request #14]")
         .expect("reopen PR");

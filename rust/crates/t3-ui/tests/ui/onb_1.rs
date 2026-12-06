@@ -22,6 +22,8 @@ use t3_ui::{
     state::url::{Location, RoutePolicy, UrlClient, UrlRequest, UrlSnapshot, UrlState},
 };
 
+use crate::headless::REAL_WAIT;
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Scenario {
     #[default]
@@ -114,7 +116,7 @@ impl Controls {
             }))
             .expect("running fixture");
         result
-            .recv_timeout(nsh_testing::WAIT)
+            .recv_timeout(REAL_WAIT)
             .expect("fixture did not reply within the headless deadline")
     }
     fn release(&self) {

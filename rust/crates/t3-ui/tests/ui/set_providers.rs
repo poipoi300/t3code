@@ -769,9 +769,8 @@ fn models_and_usage((mut app, probe): (Headless, Probe)) {
         .checked;
     app.press(toggle)
         .expect("change the device balancing preference");
-    app.wait_until(
+    app.wait_until_default(
         "the saved balancing preference is reflected by the switch",
-        nsh_testing::WAIT,
         |screen| {
             screen
                 .accessibility_state(toggle)
@@ -1370,7 +1369,7 @@ fn successful_auth_with_unknown_provider_status_is_signed_in() {
 #[test]
 fn refused_browser_consent_does_not_open_the_url() {
     let (mut app, probe) = scenario("consent-denied");
-    app.wait_until("sign-in loaded", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("sign-in loaded", |screen| {
         screen
             .accessibility_state("role:button[Sign in]")
             .is_ok_and(|state| !state.disabled)
@@ -1491,7 +1490,7 @@ fn refresh_rpc_failure_does_not_show_a_toast() {
 #[test]
 fn sign_out_uses_the_selected_instance() {
     let (mut app, probe) = phone();
-    app.wait_until("sign-out loaded", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("sign-out loaded", |screen| {
         screen
             .accessibility_state("role:button[Sign out]")
             .is_ok_and(|state| !state.disabled)
@@ -1511,17 +1510,13 @@ fn managed_chatgpt_sign_in_uses_the_server_callback() {
     let (mut app, probe) = scenario("managed");
     app.wait_for("Installed.").unwrap();
     app.press("role:button[Continue with ChatGPT]").unwrap();
-    app.wait_until(
-        "managed sign-in opened the browser",
-        nsh_testing::WAIT,
-        |_| {
-            WIRE_LOGS
-                .lock()
-                .unwrap()
-                .get(&probe.0)
-                .is_some_and(|log| log.contains_key("OpenUrl"))
-        },
-    )
+    app.wait_until_default("managed sign-in opened the browser", |_| {
+        WIRE_LOGS
+            .lock()
+            .unwrap()
+            .get(&probe.0)
+            .is_some_and(|log| log.contains_key("OpenUrl"))
+    })
     .unwrap();
     assert_eq!(
         calls(&mut app, &probe, "provider.auth.start"),
@@ -1550,7 +1545,7 @@ fn managed_chatgpt_sign_in_uses_the_chosen_method() {
         "a managed ChatGPT row picks with its buttons"
     );
     app.press("role:button[Use a different account]").unwrap();
-    app.wait_until("sign-in started", nsh_testing::WAIT, |_| {
+    app.wait_until_default("sign-in started", |_| {
         WIRE_LOGS
             .lock()
             .unwrap()
@@ -1772,7 +1767,7 @@ fn a_provider_write_lost_to_a_disconnect_is_reported() {
 #[test]
 fn a_sign_out_confirmed_after_a_reconnect_is_refused() {
     let (mut app, probe) = desktop();
-    app.wait_until("sign-out loaded", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("sign-out loaded", |screen| {
         screen
             .accessibility_state("role:button[Sign out]")
             .is_ok_and(|state| !state.disabled)
@@ -1926,10 +1921,8 @@ fn each_saved_connection_can_be_removed_from_one_picker() {
         calls(&mut app, &probe, "provider.auth.removeMethod"),
         [json!({"instanceId":"codex","methodId":"chatgpt-profile:work"})]
     );
-    app.wait_until("work removed", nsh_testing::WAIT, |screen| {
-        !screen.shows("work@example.com")
-    })
-    .unwrap();
+    app.wait_until_default("work removed", |screen| !screen.shows("work@example.com"))
+        .unwrap();
     app.press("role:button[Remove connection]").unwrap();
     app.settle();
     assert_eq!(
@@ -1958,7 +1951,7 @@ fn continue_with_chatgpt_waits_for_a_removal() {
             .unwrap()
     );
     app.press("role:button[Remove connection]").unwrap();
-    app.wait_until("removal in flight", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("removal in flight", |screen| {
         screen.enabled("role:button[Remove connection]") == Ok(false)
     })
     .unwrap();
@@ -2276,7 +2269,7 @@ fn terminal_input_queued_when_the_sign_in_finishes_is_never_sent() {
     assert!(typed(&mut app, &probe).is_empty());
     app.press_key("ctrl+shift+e").expect("finish the sign-in");
     app.settle();
-    app.wait_until("terminal closed", nsh_testing::WAIT, |screen| {
+    app.wait_until_default("terminal closed", |screen| {
         screen.matches("label:Provider sign-in terminal") == Ok(false)
     })
     .unwrap();

@@ -129,7 +129,7 @@ fn virtualized_keyboard_selection_reaches_rows_outside_the_initial_window() {
             .screen()
             .id("role:combobox[Command palette]")
             .expect("palette input");
-        app.wait_until("palette initial focus", nsh_testing::WAIT, move |screen| {
+        app.wait_until_default("palette initial focus", move |screen| {
             screen.commands().iter().any(|(target, command)| {
                 *target == input && matches!(command, nsh_core::Command::Focus)
             })

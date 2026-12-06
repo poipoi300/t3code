@@ -137,7 +137,7 @@ fn browse(window: (f32, f32)) {
     app.press("role:button[Filters]").expect("filters");
     app.press("State").expect("state menu");
     app.press("Closed").expect("closed filter");
-    app.wait_for_gone("role:menu", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:menu")
         .expect("state selection closes Filters");
     app.wait_for("Closed change").expect("filtered host reply");
     assert!(!app.screen().matches("Small change").expect("old result"));

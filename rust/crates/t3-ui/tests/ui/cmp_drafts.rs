@@ -290,7 +290,7 @@ fn editor_changes_survive_remount_and_do_not_cross_environment_scopes() {
         app.wait_for("saved 😀 typed")
             .expect("restored through binding");
         app.press("role:button[Mount]").expect("unmount");
-        app.wait_for_gone("id:composer-editor", nsh_testing::WAIT)
+        app.wait_for_gone_default("id:composer-editor")
             .expect("the editor unmounted");
         app.press("role:button[Mount]").expect("mount");
         app.wait_for("saved 😀 typed")

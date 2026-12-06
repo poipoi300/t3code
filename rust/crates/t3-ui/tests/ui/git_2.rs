@@ -343,7 +343,7 @@ fn a_ref_switch_refused_after_the_picker_closed_still_reports_the_toast() {
     app.press("role:option[feature]").expect("select");
     app.wait_for("text:selected:feature")
         .expect("client switch");
-    app.wait_for_gone("role:option[feature]", nsh_testing::WAIT)
+    app.wait_for_gone_default("role:option[feature]")
         .expect("picker closed");
     app.press("role:button[Release replies]").expect("answer");
     app.wait_for("This connection cannot change the thread's branch.")
