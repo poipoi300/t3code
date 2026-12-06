@@ -20,6 +20,7 @@ fn CommandFixture() -> impl IntoElement {
     let generation = signal(0u32);
     let outside_presses = signal(0u32);
     let page_presses = signal(0u32);
+    let under_presses = signal(0u32);
     on_key("ctrl+r", move |_| open.set(true));
     view()
         .w_full()
@@ -68,6 +69,17 @@ fn CommandFixture() -> impl IntoElement {
                     .on_press(move || page_presses.update(|count| *count += 1))
                     .child(text(move || {
                         format!("page presses: {}", page_presses.get())
+                    })),
+            ),
+        )
+        .child(
+            // A page control under the popup at phone size.
+            view().absolute().top(px(150.0)).left(px(0.0)).child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("Under popup")))
+                    .on_press(move || under_presses.update(|count| *count += 1))
+                    .child(text(move || {
+                        format!("under presses: {}", under_presses.get())
                     })),
             ),
         )
@@ -497,6 +509,56 @@ fn clicking_the_backdrop_during_exit_reaches_the_page() {
     assert!(app.screen().shows("outside presses: 1"));
 }
 
+/// TS `command.tsx` makes the popup ignore pointers while it closes, so a click on the
+/// retiring popup reaches the page under it; while open, the popup keeps the click.
+#[test]
+fn clicking_the_popup_during_exit_reaches_the_page_under_it() {
+    for exiting in [false, true] {
+        let mut app = fixture(PHONE);
+        app.press("role:button[Open palette]").expect("open");
+        app.wait_for("Search projects").expect("popup");
+        let backdrop = app
+            .screen()
+            .id("id:command-dialog-backdrop")
+            .expect("backdrop");
+        let under_selector = "role:button[Under popup]";
+        let under = app
+            .screen()
+            .id(under_selector)
+            .expect("page control under the popup");
+        let bounds = app
+            .screen()
+            .layout_nodes()
+            .iter()
+            .find(|node| node.id == under)
+            .expect("laid out view")
+            .bounds;
+        let at = bounds.center() - bounds.origin;
+        if exiting {
+            app.engine().control().dispatch_event(
+                backdrop,
+                EventKind::PressDown,
+                EventPayload::None,
+            );
+            app.wait_for("text:outside presses: 1")
+                .expect("exit begins");
+        }
+        // Whatever is on top at that point gets the press: a popup row while open, the page
+        // control once the popup ignores pointers on its way out.
+        let _ = app.click_at(under_selector, at);
+        let want = if exiting {
+            "under presses: 1"
+        } else {
+            "under presses: 0"
+        };
+        assert!(
+            app.screen().shows(want),
+            "exiting={exiting}: want {want}, screen {:?}",
+            app.screen().texts()
+        );
+    }
+}
+
 #[test]
 fn exit_retains_an_inert_popup_and_interrupted_exit_keeps_the_same_mount() {
     let mut app = fixture(DESKTOP);
@@ -659,3 +721,5 @@ fn content_labels_are_named_and_searched_as_given() {
         .expect("the content item is searched by its own text");
     assert!(app.screen().shows("Paramètres"));
 }
+
+// ---- re-review probes (lane 51b reviewer, round 1) ----
