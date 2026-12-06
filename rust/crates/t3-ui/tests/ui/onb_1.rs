@@ -114,8 +114,8 @@ impl Controls {
             }))
             .expect("running fixture");
         result
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("fixture reply")
+            .recv_timeout(nsh_testing::WAIT)
+            .expect("fixture did not reply within the headless deadline")
     }
     fn release(&self) {
         self.inspect(|p| {

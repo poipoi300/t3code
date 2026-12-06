@@ -811,11 +811,9 @@ fn the_link_dialog_sends_exactly_the_chosen_machine_access_and_code() {
             r#"Link answers: environment link {"type":"link","environmentId":"ws","label":"Workstation","urls":["https://work.tail.ts.net"],"access":"approval-required","pairingCode":"CODE-1"}"#,
         )
         .expect("exactly what was chosen, once");
-        app.wait_until(
-            "dialog closes",
-            std::time::Duration::from_secs(2),
-            |screen| !screen.shows("Pairing code"),
-        )
+        app.wait_until("dialog closes", nsh_testing::WAIT, |screen| {
+            !screen.shows("Pairing code")
+        })
         .expect("closed after the answer");
     }
 }
