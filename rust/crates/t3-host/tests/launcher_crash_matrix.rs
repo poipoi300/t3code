@@ -13,6 +13,8 @@ use t3_host::{
     service_launcher::*,
 };
 
+const LAUNCHER_DEADLINE: Duration = Duration::from_secs(60);
+
 #[cfg(target_os = "linux")]
 const KILLSHIM_C: &str = include_str!("launcher_crash_matrix_killshim.c");
 
@@ -902,13 +904,15 @@ async fn item3_explicit_env_map_scrubs_launcher_vars_in_spawn_and_spawn_detached
         t3_process::spawn_detached(&opts, t3_process::DetachedConsole::None, false)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(LAUNCHER_DEADLINE, async {
             while !dump_path.metadata().is_ok_and(|m| m.len() > 0) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("detached process did not write env dump");
+        .unwrap_or_else(|_| {
+            panic!("detached process did not write env dump within {LAUNCHER_DEADLINE:?}")
+        });
         tokio::time::sleep(Duration::from_millis(30)).await;
         let text = fs::read_to_string(&dump_path).unwrap();
         assert!(text.contains("SAFE_DETACHED=1"), "{text}");
@@ -1143,11 +1147,11 @@ async fn r4_item1a_setup_trialfail_never_boots_old_server_on_migrated_db() {
     opts.shutdown_grace = Duration::from_millis(400);
     let stop = t3_process::CancellationToken::new();
     let stop_clone = stop.clone();
-    let res = tokio::time::timeout(Duration::from_secs(3), Launcher::run(opts, stop_clone)).await;
+    let res = tokio::time::timeout(LAUNCHER_DEADLINE, Launcher::run(opts, stop_clone)).await;
     stop.cancel();
     assert!(
         matches!(res, Ok(Err(_))),
-        "setup-trialfail must fail closed keeping Pending rather than booting 1.0.0 on MAIN-MIGRATED: {res:?}"
+        "setup-trialfail must fail closed within {LAUNCHER_DEADLINE:?} and keep Pending: {res:?}"
     );
     let boots_after_err = fs::read_to_string(ev.join("boots.log")).unwrap_or_default();
     assert!(

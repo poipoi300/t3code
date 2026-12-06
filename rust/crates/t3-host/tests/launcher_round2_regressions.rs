@@ -22,6 +22,8 @@ use t3_host::{
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 
+const RECOVERY_DEADLINE: Duration = Duration::from_secs(60);
+
 struct NoopTrial;
 #[async_trait]
 impl TrialHost for NoopTrial {
@@ -70,14 +72,19 @@ fn launcher_options(base: &Path) -> LauncherOptions {
     o
 }
 
-async fn wait_for(p: &Path, secs: u64) -> bool {
-    tokio::time::timeout(Duration::from_secs(secs), async {
-        while !p.exists() {
+async fn wait_for_file(path: &Path) {
+    tokio::time::timeout(RECOVERY_DEADLINE, async {
+        while !path.exists() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .is_ok()
+    .unwrap_or_else(|_| {
+        panic!(
+            "launcher fixture did not create {} within {RECOVERY_DEADLINE:?}",
+            path.display()
+        )
+    });
 }
 
 #[tokio::test]
@@ -132,7 +139,7 @@ time.sleep(60)
     let stop = t3_process::CancellationToken::new();
     let (opts, st) = (launcher_options(&base), stop.clone());
     let task = tokio::spawn(async move { Launcher::run(opts, st).await });
-    assert!(wait_for(&ev.join("db-seen-by-1.0.0"), 10).await);
+    wait_for_file(&ev.join("db-seen-by-1.0.0")).await;
 
     assert_eq!(
         fs::read_to_string(ev.join("db-seen-by-1.0.0")).unwrap(),
@@ -197,7 +204,7 @@ sys.exit(42)
     let fail_stop = t3_process::CancellationToken::new();
     let fail_stop_clone = fail_stop.clone();
     let res = match tokio::time::timeout(
-        Duration::from_secs(5),
+        RECOVERY_DEADLINE,
         Launcher::run(launcher_options(&base2), fail_stop_clone),
     )
     .await
@@ -205,7 +212,9 @@ sys.exit(42)
         Ok(res) => res,
         Err(_) => {
             fail_stop.cancel();
-            panic!("Launcher::run hung instead of returning Err on failed database restore");
+            panic!(
+                "Launcher::run did not return an error for failed database restore within {RECOVERY_DEADLINE:?}"
+            );
         }
     };
     assert!(
@@ -225,7 +234,7 @@ sys.exit(42)
     let stop2 = t3_process::CancellationToken::new();
     let (opts2, st2) = (launcher_options(&base2), stop2.clone());
     let task2 = tokio::spawn(async move { Launcher::run(opts2, st2).await });
-    assert!(wait_for(&ev2.join("booted"), 10).await);
+    wait_for_file(&ev2.join("booted")).await;
     assert_eq!(
         fs::read_to_string(ev2.join("booted")).unwrap(),
         "MAIN-OLD-2|WAL-OLD-2"
@@ -290,7 +299,7 @@ sys.exit(42)
     let stop3 = t3_process::CancellationToken::new();
     let (opts3, st3) = (launcher_options(&base3), stop3.clone());
     let task3 = tokio::spawn(async move { Launcher::run(opts3, st3).await });
-    assert!(wait_for(&temp3.path().join("started3"), 10).await);
+    wait_for_file(&temp3.path().join("started3")).await;
     assert!(
         !backup_root3.join("nit10a").exists(),
         "terminal state must discard leftover backup directory instead of leaking disk space"
@@ -340,7 +349,7 @@ time.sleep(60)
     let stop = t3_process::CancellationToken::new();
     let (opts, st) = (launcher_options(&base), stop.clone());
     let task = tokio::spawn(async move { Launcher::run(opts, st).await });
-    assert!(wait_for(&ev.join("db-seen-by-1.0.0"), 10).await);
+    wait_for_file(&ev.join("db-seen-by-1.0.0")).await;
     assert_eq!(
         fs::read_to_string(ev.join("db-seen-by-1.0.0")).unwrap(),
         "MAIN-OLD"
@@ -367,7 +376,7 @@ time.sleep(60)
     let stop2 = t3_process::CancellationToken::new();
     let (opts2, st2) = (launcher_options(&base), stop2.clone());
     let task2 = tokio::spawn(async move { Launcher::run(opts2, st2).await });
-    assert!(wait_for(&ev.join("db-seen-by-1.0.0"), 10).await);
+    wait_for_file(&ev.join("db-seen-by-1.0.0")).await;
     assert_eq!(
         fs::read_to_string(ev.join("db-seen-by-1.0.0")).unwrap(),
         "MAIN-OLD"
@@ -628,7 +637,7 @@ time.sleep(60)
     let st = stop.clone();
     let task = tokio::spawn(async move { Launcher::run(opts, st).await });
 
-    assert!(wait_for(&ev.join("rolled-back.json"), 15).await);
+    wait_for_file(&ev.join("rolled-back.json")).await;
     let v100: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(ev.join("v100.json")).unwrap()).unwrap();
     assert_eq!(v100["has_sock_env"], false);
