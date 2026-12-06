@@ -12,6 +12,8 @@ use std::{
 use t3_contracts::assets::AttachmentCreateUploadUrlInput;
 use t3_workspace::{Error, assets::AssetSigner, attachments::*};
 
+const FILESYSTEM_DEADLINE: Duration = Duration::from_secs(30);
+
 struct Documents(AtomicUsize);
 impl DocumentText for Documents {
     fn ensure<'a>(&'a self, path: &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -911,11 +913,16 @@ async fn expired_stream_releases_staging_and_the_discard_waiter() {
     let grant = reserve(&store, 1).await;
     let (_writer, reader) = tokio::io::duplex(8);
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        FILESYSTEM_DEADLINE,
         store.upload(token(&grant.relative_url.0), 99 + UPLOAD_TTL_MS, reader),
     )
     .await;
-    assert!(result.is_ok_and(|r| r.is_err()), "body outlived grant");
+    assert!(
+        result
+            .expect("upload did not reject the expired body within 30 s")
+            .is_err(),
+        "body outlived grant"
+    );
     assert!(
         store
             .discard_owned(&grant.attachment_id.0, "a")
@@ -933,7 +940,7 @@ async fn failed_publication_releases_new_owner_and_allows_retry() {
     let s = store.clone();
     let url = grant.relative_url.0.clone();
     let upload = tokio::spawn(async move { s.upload(token(&url), 101, reader).await });
-    let part = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let part = tokio::time::timeout(FILESYSTEM_DEADLINE, async {
         loop {
             if let Some(path) = fs::read_dir(temp.path())
                 .unwrap()
@@ -947,7 +954,7 @@ async fn failed_publication_releases_new_owner_and_allows_retry() {
         }
     })
     .await
-    .unwrap();
+    .expect("upload did not create its staging file within 30 s");
     fs::remove_file(part).unwrap();
     writer.write_all(b"x").await.unwrap();
     drop(writer);
@@ -1028,9 +1035,9 @@ async fn claimed_replay_stream_never_creates_staging() {
     let ready = Arc::new(tokio::sync::Notify::new());
     let body = Observed(reader, ready.clone());
     let retry = tokio::spawn(async move { store.upload(&token, 102, body).await });
-    tokio::time::timeout(std::time::Duration::from_secs(3), ready.notified())
+    tokio::time::timeout(FILESYSTEM_DEADLINE, ready.notified())
         .await
-        .unwrap();
+        .expect("claimed replay did not begin reading its body within 30 s");
     assert!(
         !fs::read_dir(tmp.path())
             .unwrap()

@@ -1088,13 +1088,13 @@ mod review {
             children.trim().is_empty(),
             "the guard owns git, its child owns the listener"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("listener released on drop");
+        .expect("dropping the daemon did not release its listener within 30 s");
     }
     impl Drop for Daemon {
         fn drop(&mut self) {

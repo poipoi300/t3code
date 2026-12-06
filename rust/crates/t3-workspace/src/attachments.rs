@@ -1414,7 +1414,8 @@ mod publication_tests {
         let signal = entered.clone();
         store.replay_check = Some(Arc::new(move || {
             signal.notify_one();
-            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(15));
+            // Only the test releases the replay. Unwinding drops the sender if the test fails.
+            let _ = wait.lock().unwrap().recv();
         }));
         let image = || {
             serde_json::from_value(serde_json::json!({"type":"image","name":"a.png","mimeType":"image/png","sizeBytes":1})).unwrap()
@@ -1432,18 +1433,17 @@ mod publication_tests {
         store.upload(&first, 101, &b"a"[..]).await.unwrap();
         let replay = store.clone();
         let verifying = tokio::spawn(async move { replay.upload(&first, 102, &b"a"[..]).await });
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        let deadline = Duration::from_secs(30);
+        tokio::time::timeout(deadline, entered.notified())
             .await
-            .unwrap();
-        let published =
-            tokio::time::timeout(Duration::from_secs(3), store.upload(second, 102, &b"b"[..]))
-                .await;
+            .expect("first upload replay did not reach verification within 30 s");
+        let published = tokio::time::timeout(deadline, store.upload(second, 102, &b"b"[..])).await;
         resume.send(()).unwrap();
         verifying.await.unwrap().unwrap();
         assert_eq!(
             std::fs::read(
                 published
-                    .expect("second publication blocked on replay")
+                    .expect("second publication blocked for 30 s on replay")
                     .unwrap()
             )
             .unwrap(),

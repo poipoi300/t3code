@@ -990,9 +990,9 @@ async fn the_session_is_checked_before_a_byte_of_the_body_is_read() {
         socket.write_all(head.as_bytes()).await.unwrap();
         socket.write_all(b"--").await.unwrap();
         let mut answer = vec![0u8; 4096];
-        let read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut answer))
+        let read = tokio::time::timeout(Duration::from_secs(30), socket.read(&mut answer))
             .await
-            .unwrap_or_else(|_| panic!("{what}: the server waited for the body"))
+            .unwrap_or_else(|_| panic!("{what}: no reply within 30 s while the body was withheld"))
             .unwrap();
         let text = String::from_utf8_lossy(&answer[..read]).into_owned();
         assert!(

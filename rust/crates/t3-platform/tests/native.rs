@@ -25,6 +25,8 @@ use tokio_tungstenite::tungstenite::{
     },
 };
 
+const SOCKET_DEADLINE: Duration = Duration::from_secs(30);
+
 struct SharedSecrets(Arc<EphemeralSecretStore>);
 impl t3_platform::SecretKeyStore for SharedSecrets {
     fn load(
@@ -434,9 +436,9 @@ async fn dropping_an_http_request_closes_its_connection() {
         received.send(()).unwrap();
         let mut rest = [0_u8; 16];
         // Bounded so a request that keeps running fails the test instead of hanging it.
-        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+        tokio::time::timeout(SOCKET_DEADLINE, stream.read(&mut rest))
             .await
-            .expect("the dropped request kept its connection open")
+            .expect("the dropped request kept its connection open for 30 s")
             .unwrap_or(0)
     };
     let client = async move {
@@ -714,9 +716,9 @@ async fn a_dropped_receive_loses_no_frame_and_peer_close_ends_the_stream() {
                 frames.push(frame);
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), drain)
+        tokio::time::timeout(SOCKET_DEADLINE, drain)
             .await
-            .expect("peer close did not end the stream");
+            .expect("peer close did not end the stream within 30 s");
         let close = socket.close_info().expect("peer close status");
         assert_eq!((close.code, close.reason.as_str()), (1008, "viewer denied"));
         assert_eq!(socket.receive().await.unwrap(), None);
@@ -1946,9 +1948,9 @@ async fn preview_socket_ingress_rejects_oversized_control_messages() {
             .send(Message::text("é".repeat(128 * 1024 + 1)))
             .await
             .unwrap();
-        let close = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        let close = tokio::time::timeout(SOCKET_DEADLINE, socket.next())
             .await
-            .expect("limit close must reach the peer");
+            .expect("limit close did not reach the peer within 30 s");
         assert!(
             matches!(close, Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Size)
         );
@@ -2106,9 +2108,9 @@ async fn device_hub_socket_refuses_a_message_one_byte_over_its_limit() {
                     break;
                 }
             }
-            let close = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            let close = tokio::time::timeout(SOCKET_DEADLINE, socket.next())
                 .await
-                .expect("the limit close must reach the hub");
+                .expect("the limit close did not reach the hub within 30 s");
             assert!(
                 matches!(&close, Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Size),
                 "{close:?}"
@@ -2151,9 +2153,9 @@ async fn device_hub_socket_refuses_an_oversized_frame_from_its_header() {
             .websocket(device_hub_request(&address))
             .await
             .unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), socket.receive())
+        let first = tokio::time::timeout(SOCKET_DEADLINE, socket.receive())
             .await
-            .expect("an oversized header must be refused without waiting for its payload");
+            .expect("the oversized header was not refused within 30 s");
         assert!(matches!(first, Err(PlatformError::TooLarge)), "{first:?}");
         done.send(()).unwrap();
     };

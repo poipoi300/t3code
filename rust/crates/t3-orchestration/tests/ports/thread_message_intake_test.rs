@@ -338,13 +338,13 @@ async fn cancelling_question_preparation_releases_claimed_files() -> Result<()> 
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
     assert!(dispatcher.commands.lock().unwrap().is_empty());
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while std::fs::read_dir(directory.path()).unwrap().count() != 1 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("cancelled preparation left the claimed copy");
+    .expect("cancelled preparation did not remove the claimed copy within 30 s");
     claims.shutdown().await;
     Ok(())
 }

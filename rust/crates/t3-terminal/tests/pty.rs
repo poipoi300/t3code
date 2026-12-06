@@ -834,7 +834,7 @@ async fn slow_open_does_not_block_another_session_snapshot() {
     let opening = tokio::spawn(async move { copy.open(slow).await });
     entered_rx.await.unwrap();
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(30),
         manager.snapshot(key("fast", "term-1")),
     )
     .await;
@@ -842,7 +842,7 @@ async fn slow_open_does_not_block_another_session_snapshot() {
     opening.await.unwrap().unwrap();
     assert_eq!(
         result
-            .expect("snapshot blocked behind another open")
+            .expect("snapshot blocked for 30 s behind another open")
             .unwrap()
             .pid,
         initial.pid

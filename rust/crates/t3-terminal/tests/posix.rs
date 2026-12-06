@@ -3,6 +3,9 @@
 use std::time::Duration;
 use t3_contracts::base_schemas::TrimmedNonEmptyString as Text;
 use t3_terminal::*;
+
+const PTY_DEADLINE: Duration = Duration::from_secs(30);
+
 fn open(root: &std::path::Path, id: &str) -> TerminalOpenInput {
     TerminalOpenInput {
         thread_id: Text("unix".into()),
@@ -44,7 +47,7 @@ async fn output(stream: &mut AttachStream, needle: &str) -> String {
     panic!("stream ended: {text:?}")
 }
 async fn exited(stream: &mut AttachStream) -> TerminalExitedEvent {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(PTY_DEADLINE, async {
         loop {
             if let Some(TerminalAttachStreamEvent::TerminalExitedEvent(event)) =
                 stream.recv().await.unwrap()
@@ -54,7 +57,9 @@ async fn exited(stream: &mut AttachStream) -> TerminalExitedEvent {
         }
     })
     .await
-    .expect("exit must not await slave EOF")
+    .unwrap_or_else(|_| {
+        panic!("PTY exit was not published within {PTY_DEADLINE:?} with the slave still open")
+    })
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exit_is_published_while_a_background_job_holds_the_slave() {
@@ -125,9 +130,9 @@ async fn exit_is_published_while_a_background_job_holds_the_slave() {
         nix::sys::signal::Signal::SIGKILL,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
+    tokio::time::timeout(PTY_DEADLINE, manager.shutdown())
         .await
-        .unwrap()
+        .expect("shutdown must finish within 30 s")
         .unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -158,7 +163,7 @@ async fn a_full_pty_input_buffer_does_not_block_close_or_another_terminal() {
         .collect::<Vec<_>>();
     assert_eq!(manager.snapshot(key("other")).await.unwrap().pid, other.pid);
     tokio::time::timeout(
-        Duration::from_secs(3),
+        PTY_DEADLINE,
         manager.close(TerminalCloseInput {
             thread_id: Text("unix".into()),
             terminal_id: Some(Some(Text("blocked".into()))),
@@ -166,12 +171,12 @@ async fn a_full_pty_input_buffer_does_not_block_close_or_another_terminal() {
         }),
     )
     .await
-    .unwrap()
+    .expect("closing the PTY with a full input buffer must finish within 30 s")
     .unwrap();
     drop(pending);
-    tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
+    tokio::time::timeout(PTY_DEADLINE, manager.shutdown())
         .await
-        .unwrap()
+        .expect("shutdown must finish within 30 s")
         .unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

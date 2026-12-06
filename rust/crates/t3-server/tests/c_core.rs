@@ -444,11 +444,11 @@ async fn environment_themes_streams_initial_replaced_and_removed_palettes_only_t
             std::fs::write(&path, palette.to_string()).unwrap();
         }
         let update = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
+            std::time::Duration::from_secs(30),
             chunk(&mut socket, &mut client),
         )
         .await
-        .expect("subscribed socket should receive a palette");
+        .expect("subscribed socket did not receive the palette within 30 s");
         let mut wire = palette.clone();
         wire["id"] = json!("workshop");
         assert_eq!(

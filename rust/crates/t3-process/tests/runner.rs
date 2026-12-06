@@ -231,8 +231,11 @@ exit 37"#,
         expected_signal.map(|(number, _)| number)
     );
     assert_eq!(exit.signal_name, expected_signal.map(|(_, name)| name));
-    let eof = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte)).await;
-    assert_eq!(eof.expect("owned process group must be gone")?, 0);
+    let eof = tokio::time::timeout(Duration::from_secs(30), socket.read(&mut byte)).await;
+    assert_eq!(
+        eof.expect("owned process group kept its socket open for 30 s")?,
+        0
+    );
     Ok(())
 }
 

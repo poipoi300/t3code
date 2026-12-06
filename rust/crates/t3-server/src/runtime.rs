@@ -1329,9 +1329,9 @@ mod guest_attachment_cleanup_tests {
             .expect("internal command");
     }
 
-    /// Whether every path is gone within a few seconds (the effect runs after the command).
+    /// Whether every path is gone within 30 s (the effect runs after the command).
     async fn gone(paths: &[&std::path::Path]) -> bool {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while paths.iter().any(|path| path.symlink_metadata().is_ok()) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

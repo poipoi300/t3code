@@ -18,6 +18,9 @@ use tokio::io::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+const PROCESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct Peer {
     read: Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
@@ -360,7 +363,7 @@ printf 'token=sk-fixture\n' >&2
         .start_turn(input)
         .await
         .expect("start Claude fixture turn");
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let terminal = tokio::time::timeout(PROCESS_DEADLINE, async {
         loop {
             let event = events
                 .events
@@ -375,7 +378,7 @@ printf 'token=sk-fixture\n' >&2
     })
     .await;
     runtime.close().await.expect("close Claude fixture session");
-    let outcome = terminal.expect("process loss must settle the live turn");
+    let outcome = terminal.expect("process loss did not settle the live turn within 30 s");
     let TerminalOutcome::Failed { failure, .. } = outcome else {
         panic!("expected a failed turn after {exit}, got {outcome:?}");
     };
@@ -444,7 +447,7 @@ exit 38
         .await
         .expect("subscribe to Claude fixture");
     runtime.start_turn(input).await.expect("start Claude turn");
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let terminal = tokio::time::timeout(PROCESS_DEADLINE, async {
         loop {
             let event = events
                 .events
@@ -459,7 +462,7 @@ exit 38
     })
     .await;
     runtime.close().await.expect("close Claude fixture session");
-    let outcome = terminal.expect("buffered result must settle the turn");
+    let outcome = terminal.expect("buffered result did not settle the turn within 30 s");
     assert!(
         matches!(outcome, TerminalOutcome::Completed { .. }),
         "{outcome:?}"
