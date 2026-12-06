@@ -3,7 +3,13 @@ use super::shell::{region, settings_page_container, settings_section};
 use crate::{
     i18n::{Text, Value, t, tr},
     runtime::{rt, services::connection, tasks::TaskOwner},
-    screens::connect::{ConnectionActions, OutdatedUpdateSurface, outdated_update_control},
+    screens::{
+        connect::{
+            ConnectionActions, OutdatedUpdateSurface, observe_server_update,
+            outdated_update_control,
+        },
+        server_update,
+    },
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -20,7 +26,10 @@ use t3_client::{
     connection::{ConnectionDiagnosis, ConnectionMode, FailureKind, HopResult, Phase},
     platform::Platform,
     relay::RelayRouteReview,
-    services::settings::{SavedRouteEdit, saved_route_address, saved_route_label},
+    services::{
+        settings::{SavedRouteEdit, saved_route_address, saved_route_label},
+        updates::{ServerUpdateStage, ServerUpdateState},
+    },
     types::EnvironmentId,
 };
 use t3_client::{
@@ -157,6 +166,23 @@ pub(super) fn saved(entry: &EnvironmentEntry) -> bool {
     })
 }
 
+type LocalVersionView = dyn Fn(EnvironmentId, Option<String>) -> AnyElement;
+
+#[derive(Clone)]
+pub(super) struct LocalVersionPanel(pub Rc<LocalVersionView>);
+
+impl LocalVersionPanel {
+    pub(super) fn new<P: Platform + Clone + 'static>(
+        client: &ClientRuntime<P>,
+        version: Option<&'static str>,
+    ) -> Self {
+        let client = client.clone();
+        Self(Rc::new(move |id, address| {
+            server_update::local_version_row(&client, id, address, version)
+        }))
+    }
+}
+
 pub fn screen() -> AnyElement {
     let rt = rt();
     let services = rt.backend().connection_settings().map(stored);
@@ -284,6 +310,8 @@ fn saved_environment(
     let permissions_open = signal(false);
     let details_open = signal(false);
     let outdated_entry = computed(move || Some(row.get()));
+    let update_state =
+        row.with_untracked(|entry| observe_server_update(actions.get().as_deref(), &entry.id));
     let owner = stored(Owner::current());
     let commands = Commands {
         tasks: TaskOwner::here(),
@@ -291,8 +319,19 @@ fn saved_environment(
         error: signal(None),
     };
     region(
-        move || (row.get(), relay_tick.get()),
-        move |(entry, _)| {
+        move || {
+            let restarting = update_state.with(|state| {
+                matches!(
+                    state,
+                    ServerUpdateState::Running {
+                        stage: ServerUpdateStage::Resuming,
+                        ..
+                    }
+                )
+            });
+            (row.get(), relay_tick.get(), restarting)
+        },
+        move |(entry, _, restarting)| {
             let id = stored(entry.id.clone());
             let connected = entry.state.phase == Phase::Connected;
             let unsupported =
@@ -306,11 +345,13 @@ fn saved_environment(
                     .iter()
                     .any(|r| r.mode == ConnectionMode::Remote && !r.id.starts_with("learned:"));
             let diagnosis = services.and_then(|s| {
-                (!unsupported)
+                (!unsupported && !restarting)
                     .then(|| s.get().diagnose(&entry.id))
                     .flatten()
             });
-            let status = if unsupported {
+            let status = if restarting {
+                t("Restarting")
+            } else if unsupported {
                 t("Client not supported")
             } else if !enabled {
                 t("Off")
@@ -434,7 +475,7 @@ fn saved_environment(
                             outdated_entry,
                             actions,
                             owner,
-                            OutdatedUpdateSurface::Settings,
+                            OutdatedUpdateSurface::Settings(update_state),
                         ))
                         .child(switch_control)
                         .child(services.map(|s| {
@@ -455,6 +496,10 @@ fn saved_environment(
                     diagnosis
                         .map(|d| diagnosis_details(d, host, id, services, commands, details_open)),
                 )
+                .child(region(
+                    move || update_state.get(),
+                    |state| server_update::progress_line(&state),
+                ))
                 .child(region(
                     move || routes_open.get(),
                     move |open| {

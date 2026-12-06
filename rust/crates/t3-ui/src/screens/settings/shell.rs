@@ -649,6 +649,13 @@ pub fn screen_for<P: t3_client::platform::Platform + Clone + 'static>(
         if page == SettingsPage::About {
             provide_context(super::about::UpdateTrackPanel::new(client));
         }
+        if page == SettingsPage::Access {
+            let version = use_context::<Rc<dyn crate::screens::connect::ConnectionActions>>()
+                .map_or(option_env!("T3_APP_VERSION"), |actions| {
+                    actions.app_version()
+                });
+            provide_context(super::connections::LocalVersionPanel::new(client, version));
+        }
         if page == SettingsPage::Browser {
             provide_context(super::browser::Services::new(client));
         }

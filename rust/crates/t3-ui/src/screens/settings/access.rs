@@ -1,6 +1,6 @@
 //! Port of ConnectionsSettings.tsx AccessSettings and SessionPermissions.tsx.
 use super::{
-    connections::{Services, action, saved},
+    connections::{LocalVersionPanel, Services, action, saved},
     shell::{region, settings_page_container, settings_section},
 };
 use crate::{
@@ -117,6 +117,7 @@ fn primary(e: &EnvironmentEntry) -> bool {
 
 pub fn screen() -> AnyElement {
     let rt = rt();
+    let version_panel = stored(use_context::<LocalVersionPanel>());
     let urls = use_context::<UrlState>();
     let requested = computed(move || {
         urls.and_then(|url| validate_settings_route_search(&url.location.get().search).machine)
@@ -194,33 +195,46 @@ pub fn screen() -> AnyElement {
                     view()
                         .child(region(
                             move || {
-                                entry
-                                    .get()
-                                    .map(|e| (e.label, e.state.phase == Phase::Connected))
+                                entry.get().map(|e| {
+                                    let local_route = e
+                                        .routes
+                                        .first()
+                                        .filter(|route| route.mode == ConnectionMode::Local)
+                                        .map(t3_client::services::settings::saved_route_address);
+                                    (e.label, e.state.phase == Phase::Connected, local_route)
+                                })
                             },
                             move |env| {
-                                env.map(|(label, online)| {
+                                env.map(|(label, online, local_route)| {
                                     settings_section(
                                         "connections-environment",
                                         label.into(),
                                         view()
-                                            .app_class(tw("px-3 sm:px-4"))
-                                            .child(action(t("Permissions"), move || {
-                                                opened.update(|v| *v = !*v)
+                                            .child(local_route.and_then(|address| {
+                                                version_panel
+                                                    .get()
+                                                    .map(|panel| (panel.0)(id.get(), address))
                                             }))
-                                            .child(region(
-                                                move || opened.get(),
-                                                move |show| {
-                                                    show.then(|| {
-                                                        session_permissions(
-                                                            id.get(),
-                                                            online,
-                                                            false,
-                                                            services,
-                                                        )
-                                                    })
-                                                },
-                                            )),
+                                            .child(
+                                                view()
+                                                    .app_class(tw("px-3 sm:px-4"))
+                                                    .child(action(t("Permissions"), move || {
+                                                        opened.update(|v| *v = !*v)
+                                                    }))
+                                                    .child(region(
+                                                        move || opened.get(),
+                                                        move |show| {
+                                                            show.then(|| {
+                                                                session_permissions(
+                                                                    id.get(),
+                                                                    online,
+                                                                    false,
+                                                                    services,
+                                                                )
+                                                            })
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                 })
                             },

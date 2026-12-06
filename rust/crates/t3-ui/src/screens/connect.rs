@@ -33,7 +33,7 @@ use t3_client::connection::saved_environment::{
 use t3_client::connection::{
     ConnectionDiagnosis, ConnectionFailure, PairingInput, Phase, present_connection_state,
 };
-use t3_client::services::updates::{ServerUpdateStage, ServerUpdateState};
+use t3_client::services::updates::ServerUpdateState;
 use t3_client::types::EnvironmentId;
 
 use crate::i18n::{Text, Value, t, tr};
@@ -1098,7 +1098,23 @@ fn saved_backend_list_row(
 #[derive(Clone, Copy)]
 pub(super) enum OutdatedUpdateSurface {
     Connect,
-    Settings,
+    Settings(Signal<ServerUpdateState>),
+}
+
+pub(super) fn observe_server_update(
+    actions: Option<&dyn ConnectionActions>,
+    id: &EnvironmentId,
+) -> Signal<ServerUpdateState> {
+    let state = signal(ServerUpdateState::Idle);
+    if let Some(actions) = actions {
+        let mut states = actions.update_state(id);
+        watch(async move {
+            while let Some(next) = states.next().await {
+                state.try_set(next);
+            }
+        });
+    }
+    state
 }
 
 /// `OutdatedServerUpdateAction` for both saved-environment lists. The host reports its version
@@ -1141,17 +1157,14 @@ fn outdated_update_row(
     surface: OutdatedUpdateSurface,
 ) -> AnyElement {
     let described = signal(None::<OutdatedServer>);
-    let state = signal(ServerUpdateState::Idle);
+    let state = match surface {
+        OutdatedUpdateSurface::Connect => observe_server_update(Some(actions.as_ref()), &id),
+        OutdatedUpdateSurface::Settings(state) => state,
+    };
     let describing = actions.describe_outdated(&id);
     watch(async move {
         if let Ok(description) = describing.await {
             described.try_set(Some(description));
-        }
-    });
-    let mut states = actions.update_state(&id);
-    watch(async move {
-        while let Some(next) = states.next().await {
-            state.try_set(next);
         }
     });
     let server_label = tr("{label} server", &[("label", Value::Text(label))]);
@@ -1202,7 +1215,7 @@ fn outdated_update_row(
         move || (described.get(), state.get()),
         move |(description, state)| {
             let running = matches!(state, ServerUpdateState::Running { .. });
-            if running && matches!(surface, OutdatedUpdateSurface::Settings) {
+            if running && matches!(surface, OutdatedUpdateSurface::Settings(_)) {
                 return None;
             }
             if matches!(description, Some(OutdatedServer::CrossesTrack { .. })) {
@@ -1212,29 +1225,15 @@ fn outdated_update_row(
                         .into_element(),
                 );
             }
-            let (status, failed) = match &state {
-                ServerUpdateState::Running { stage, .. } => (
-                    Some(match stage {
-                        ServerUpdateStage::Resuming => t("Restarting…"),
-                        _ => t("Downloading…"),
-                    }),
-                    false,
-                ),
-                ServerUpdateState::Failed { message, .. } => (Some(message.clone()), true),
-                _ => (None, false),
-            };
+            let failed = matches!(state, ServerUpdateState::Failed { .. });
             let press = press.clone();
             let row = view()
                 .app_class(tw("mt-1 flex flex-col items-start gap-1"))
-                .child(status.map(|status| {
-                    let line = text(status);
-                    if failed {
-                        line.role(AccessibilityRole::Alert)
-                            .app_class(tw("text-xs text-destructive"))
-                    } else {
-                        line.app_class(tw("text-xs text-muted-foreground"))
-                    }
-                }))
+                .child(
+                    matches!(surface, OutdatedUpdateSurface::Connect)
+                        .then(|| super::server_update::progress_line(&state))
+                        .flatten(),
+                )
                 .child((!running).then(|| {
                     button(
                         ButtonContent::Label(if failed {

@@ -2,7 +2,7 @@
 use crate::{
     i18n::{Value, t, tr},
     runtime::tasks::{TaskOwner, watch},
-    screens::settings::shell::region,
+    screens::settings::shell::{SettingsRowProps, region, settings_row},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -52,6 +52,8 @@ pub(crate) struct TrackTarget {
 
 #[derive(Clone, PartialEq, Default)]
 struct Snapshot {
+    current_version: Option<String>,
+    maintain: bool,
     notice: Option<Notice>,
     track: Option<TrackTarget>,
     state: ServerUpdateState,
@@ -138,6 +140,8 @@ fn live_snapshot<P: Platform + Clone + 'static>(
                 maintain,
             });
         Snapshot {
+            current_version: current_version.map(str::to_owned),
+            maintain,
             state,
             notice,
             track,
@@ -205,19 +209,7 @@ pub(super) fn row<P: Platform + Clone + 'static>(
                             ButtonVariant::Outline,
                             ButtonSize::Xs,
                             || false,
-                            move || match client.prepare_server_update(&id, target.clone()) {
-                                Ok(update) => {
-                                    let reply = client.start_server_update(update);
-                                    let service = client.server_updates();
-                                    let id = id.clone();
-                                    tasks.spawn(async move {
-                                        if let Err(error) = reply.await {
-                                            report_start_error(&service, &id, &error);
-                                        }
-                                    });
-                                }
-                                Err(error) => report_preparation_error(&error),
-                            },
+                            move || start_update(&client, &id, &target, tasks),
                         )
                         .into_element()
                     }
@@ -244,39 +236,146 @@ pub(super) fn row<P: Platform + Clone + 'static>(
     )
 }
 
+pub(super) fn local_version_row<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+    id: EnvironmentId,
+    address: Option<String>,
+    version: Option<&'static str>,
+) -> AnyElement {
+    let snapshot = live_snapshot(client, &id, version);
+    let client = client.clone();
+    let tasks = TaskOwner::here();
+    region(
+        move || snapshot.get(),
+        move |Snapshot {
+                  current_version,
+                  maintain,
+                  notice,
+                  state,
+                  ..
+              }| {
+            let running = matches!(state, ServerUpdateState::Running { .. });
+            let failed = matches!(state, ServerUpdateState::Failed { .. });
+            if !maintain && !running && !failed {
+                return None;
+            }
+            let mut row =
+                SettingsRowProps::titled("local-server-version", t("Version").into()).first();
+            if !running && !failed {
+                let description = current_version
+                    .into_iter()
+                    .chain(address.clone())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                row = row.description(move || {
+                    if description.is_empty() {
+                        t("Loading…").into()
+                    } else {
+                        description.clone().into()
+                    }
+                });
+            } else {
+                row = row.children(move || {
+                    view()
+                        .app_class(tw("mt-1 pb-2"))
+                        .child(progress_line(&state))
+                });
+            }
+            if let Some(notice) = notice.filter(|_| !running) {
+                let client = client.clone();
+                let id = id.clone();
+                row = row.control(move || match &notice.action {
+                    Action::Update => {
+                        let target = notice.versions.client_version.clone();
+                        let label = if failed {
+                            t("Retry update")
+                        } else {
+                            tr(
+                                "Update to {version}",
+                                &[("version", Value::Text(target.clone()))],
+                            )
+                        };
+                        let (client, id) = (client.clone(), id.clone());
+                        button(
+                            ButtonContent::Label(label),
+                            ButtonVariant::Outline,
+                            ButtonSize::Sm,
+                            || false,
+                            move || start_update(&client, &id, &target, tasks),
+                        )
+                        .into_element()
+                    }
+                    Action::Manual(command) => text(command.clone())
+                        .app_class(tw("font-mono text-xs"))
+                        .into_element(),
+                    Action::Managed(reason) => text(reason.clone()).into_element(),
+                    Action::SwitchTrack => {
+                        text(t("Switch tracks in About → Update track")).into_element()
+                    }
+                    Action::None => view().into_element(),
+                });
+            }
+            Some(settings_row(row))
+        },
+    )
+}
+
+fn start_update<P: Platform + Clone + 'static>(
+    client: &ClientRuntime<P>,
+    id: &EnvironmentId,
+    target: &str,
+    tasks: TaskOwner,
+) {
+    match client.prepare_server_update(id, target.into()) {
+        Ok(update) => {
+            let reply = client.start_server_update(update);
+            let service = client.server_updates();
+            let id = id.clone();
+            tasks.spawn(async move {
+                if let Err(error) = reply.await
+                    && !matches!(error, ClientError::Cancelled)
+                {
+                    report_start_error(&service, &id, &error);
+                }
+            });
+        }
+        Err(error) => report_preparation_error(&error),
+    }
+}
+
+pub(super) fn progress_line(state: &ServerUpdateState) -> Option<AnyElement> {
+    let message = match state {
+        ServerUpdateState::Idle => return None,
+        ServerUpdateState::Running { stage, .. } => match stage {
+            ServerUpdateStage::Downloading | ServerUpdateStage::Installing => t("Downloading…"),
+            ServerUpdateStage::Resuming => t("Restarting…"),
+        },
+        ServerUpdateState::Succeeded { target_version } => tr(
+            "Reconnected on t3@{version}.",
+            &[("version", Value::Text(target_version.clone()))],
+        ),
+        ServerUpdateState::Failed { message, .. } => message.clone(),
+    };
+    let line = text(message);
+    Some(if matches!(state, ServerUpdateState::Failed { .. }) {
+        line.role(AccessibilityRole::Alert)
+            .app_class(tw("text-xs text-destructive"))
+            .into_element()
+    } else {
+        line.app_class(tw("text-xs")).into_element()
+    })
+}
+
 pub(crate) fn progress(
     service: t3_client::services::updates::ServerUpdateService,
     id: EnvironmentId,
     state: ServerUpdateState,
 ) -> Option<AnyElement> {
-    let (message, failed, settled) = match state {
-        ServerUpdateState::Idle => return None,
-        ServerUpdateState::Running { stage, .. } => (
-            match stage {
-                ServerUpdateStage::Downloading | ServerUpdateStage::Installing => t("Downloading…"),
-                ServerUpdateStage::Resuming => t("Restarting…"),
-            },
-            false,
-            false,
-        ),
-        ServerUpdateState::Succeeded { target_version } => (
-            tr(
-                "Reconnected on t3@{version}.",
-                &[("version", Value::Text(target_version))],
-            ),
-            false,
-            true,
-        ),
-        ServerUpdateState::Failed { message, .. } => (message, true, true),
-    };
-    let status = text(message);
-    let status = if failed {
-        status
-            .role(AccessibilityRole::Alert)
-            .app_class(tw("text-xs text-destructive"))
-    } else {
-        status.app_class(tw("text-xs"))
-    };
+    let status = progress_line(&state)?;
+    let settled = matches!(
+        state,
+        ServerUpdateState::Succeeded { .. } | ServerUpdateState::Failed { .. }
+    );
     Some(
         view()
             .app_class(tw("flex min-w-0 flex-col gap-1"))

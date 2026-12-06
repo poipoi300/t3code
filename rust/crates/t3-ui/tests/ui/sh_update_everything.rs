@@ -1336,13 +1336,16 @@ fn an_outdated_saved_server_updates_from_connection_settings() {
         .expect("one request before the server returns");
     app.wait_for("server is downloading").expect("reply held");
     assert_eq!(app.screen().count(update), Ok(0));
-    let downloading = app.screen().shows("Downloading…");
+    app.wait_for("Downloading…")
+        .expect("download progress is visible");
     app.press_key("ctrl+shift+h").expect("accept the update");
     app.wait_for("server is resuming")
         .expect("handed to the server");
     assert_eq!(app.screen().count(update), Ok(0));
-    let restarting = app.screen().shows("Restarting…");
-    assert_eq!((downloading, restarting), (false, false));
+    app.wait_for("Restarting…")
+        .expect("restart progress is visible");
+    app.wait_for("text:/ · Restarting$/")
+        .expect("the connection subtitle reflects the restart");
     app.press_key("ctrl+shift+r")
         .expect("server comes back compatible");
     app.press_key("ctrl+shift+a").expect("poll again");
@@ -1363,4 +1366,90 @@ fn connection_settings_refuses_an_outdated_server_on_the_other_track() {
     app.press_key("ctrl+shift+i").expect("inspect");
     app.wait_for("0 update calls, required true")
         .expect("nothing sent");
+}
+
+#[component]
+fn LocalVersionFixture() -> impl IntoElement {
+    use t3_client::types::EnvironmentId;
+    use t3_ui::{
+        runtime::{
+            Rt,
+            host::{Choice, Started},
+        },
+        state::nav::{Navigator, Route, SettingsPage},
+    };
+
+    t3_ui::theme::install(&Default::default());
+    let spawn_client = spawner();
+    let server = FakeEnvironment::new("machine", spawn_client.clone());
+    managed_server(&server, "machine", "Local host", true);
+    let stream = server.stream_results(MANAGED_UPDATE);
+    let store = ClientStore::default();
+    let client = ClientRuntime::new(
+        server.platform(),
+        store.clone(),
+        OrchestrationV2CreationSource::Web,
+        spawn_client.clone(),
+    );
+    let pairing = client.pair(server.pairing());
+    let local = client.clone();
+    spawn_client(
+        async move {
+            pairing.await.expect("paired");
+            local.supply_test_primary_route(&EnvironmentId("machine".into()));
+        }
+        .boxed_local(),
+    );
+    on_key("ctrl+shift+h", move |_| {
+        stream
+            .unbounded_send(Ok(json!({
+                "type":"complete",
+                "result":{"method":"boot-service","targetVersion":"1.1.0","updateId":"trial"}
+            })))
+            .expect("update is waiting");
+    });
+    Rt::boot(
+        store,
+        Started {
+            backend: Rc::new(client.clone()),
+            choice: Choice::Client,
+            paired: true,
+        },
+    );
+    provide_context(Navigator::new(Route::Settings(SettingsPage::Access)));
+    provide_context(t3_ui::runtime::services::connection::actions_for_version(
+        &client,
+        Some("1.1.0"),
+    ));
+    toast_provider(
+        t3_ui::screens::settings::shell::screen_for(SettingsPage::Access, &client),
+        Position::TopRight,
+    )
+}
+
+#[test]
+fn the_local_version_row_keeps_progress_in_sharing_and_access() {
+    let mut config = EngineConfig {
+        ui_sets: t3_ui::registries(),
+        viewport: size(px(DESKTOP.0), px(DESKTOP.1)),
+        ..EngineConfig::new(Root::of::<LocalVersionFixture>())
+    };
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).expect("headless local server");
+    app.wait_for("Local host")
+        .expect("local environment selected");
+    let update = "role:button[Update to 1.1.0]";
+    app.wait_for("text:/^Version$/")
+        .expect("the local Version row is visible");
+    app.wait_for(update)
+        .expect("version mismatch offers an update");
+    app.press(update).expect("start the local update");
+    app.wait_for("Downloading…")
+        .expect("local download progress is visible");
+    assert_eq!(app.screen().count(update), Ok(0));
+    app.press_key("ctrl+shift+h").expect("accept the update");
+    app.wait_for("Restarting…")
+        .expect("local restart progress is visible");
+    assert_eq!(app.screen().count(update), Ok(0));
 }
