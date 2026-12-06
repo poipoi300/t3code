@@ -423,6 +423,7 @@ pub fn command_dialog<E: IntoElement>(
                 .label(move || label.resolve())
                 // Keep the native layer alive until both explicit CSS-equivalent tracks end.
                 .animation(ModalAnimation::None)
+                .closing(move || !open.get())
                 .close_on_escape(false)
                 .close_on_backdrop_press(false)
                 .close_on_swipe(false)

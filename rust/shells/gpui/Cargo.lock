@@ -4586,7 +4586,7 @@ dependencies = [
 [[package]]
 name = "nsh-base"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "chrono",
  "html5ever",
@@ -4610,7 +4610,7 @@ dependencies = [
 [[package]]
 name = "nsh-core"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -4643,7 +4643,7 @@ dependencies = [
 [[package]]
 name = "nsh-engine"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -4661,7 +4661,7 @@ dependencies = [
 [[package]]
 name = "nsh-macros"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "imagesize 0.15.0",
  "proc-macro2",
@@ -4674,7 +4674,7 @@ dependencies = [
 [[package]]
 name = "nsh-markdown"
 version = "1.0.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "unicode-id",
 ]
@@ -4682,7 +4682,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-android"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -4699,7 +4699,7 @@ dependencies = [
 [[package]]
 name = "nsh-platform-gpui"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4732,7 +4732,7 @@ dependencies = [
 [[package]]
 name = "nsh-updater"
 version = "0.5.0"
-source = "git+https://github.com/poipoi300/nsh?rev=cf6770178a163c7fb3786631f25247d7e939a614#cf6770178a163c7fb3786631f25247d7e939a614"
+source = "git+https://github.com/poipoi300/nsh?rev=563984150078ebaa6139cebf2a4d440d436a31cc#563984150078ebaa6139cebf2a4d440d436a31cc"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
