@@ -29,6 +29,7 @@ pub fn watch<T: 'static>(future: impl Future<Output = T> + 'static) -> Spawned<T
     spawn(future)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};

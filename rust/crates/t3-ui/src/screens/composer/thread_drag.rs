@@ -141,7 +141,7 @@ impl ThreadContextDropTarget {
                     DragEvent::Move(position) if active.get_untracked() => {
                         let route = drag.nav.top();
                         let inside = element.contains_window_hit(position).await;
-                        #[cfg(test)]
+                        #[cfg(all(test, not(target_arch = "wasm32")))]
                         route_tests::pause_after_measurement().await;
                         if drag.nav.top() == route {
                             target.over.set(inside);
@@ -156,7 +156,7 @@ impl ThreadContextDropTarget {
                             && let Some(keys) = parse_thread_drag_payload(&payload)
                         {
                             let inside = element.contains_window_hit(position).await;
-                            #[cfg(test)]
+                            #[cfg(all(test, not(target_arch = "wasm32")))]
                             route_tests::pause_after_measurement().await;
                             if inside && active.get_untracked() && drag.nav.top() == route {
                                 on_drop(keys);
@@ -165,7 +165,7 @@ impl ThreadContextDropTarget {
                     }
                     _ => target.clear(),
                 }
-                #[cfg(test)]
+                #[cfg(all(test, not(target_arch = "wasm32")))]
                 route_tests::acknowledge_event();
             }
         });
@@ -400,6 +400,7 @@ pub(crate) fn thread_import_notice() {
     }));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,6 +1467,7 @@ mod tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod route_tests {
     use super::*;

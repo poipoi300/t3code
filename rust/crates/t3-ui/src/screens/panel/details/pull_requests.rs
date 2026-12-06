@@ -590,7 +590,7 @@ fn row<P: Platform + Clone + 'static>(
             _ => {}
         }
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     if let Some(probe) = use_context::<thread_panel_parity::QueuedPress>() {
         let press: Box<dyn Fn()> = if probe.merge {
             Box::new(move || write(PullRequestAction::Merge))
@@ -865,6 +865,7 @@ fn off_head_options(term: &'static str) -> ToastOptions {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod thread_panel_parity {
     use super::*;

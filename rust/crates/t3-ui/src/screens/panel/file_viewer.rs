@@ -2105,6 +2105,7 @@ mod large_text_page_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tab_tests {
     use super::*;

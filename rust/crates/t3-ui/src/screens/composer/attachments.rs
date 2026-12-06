@@ -31,6 +31,7 @@ use crate::ui::tooltip::{TooltipOptions, tooltip, tooltip_create_handle};
 
 use crate::runtime::tasks::{TaskOwner, watch};
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

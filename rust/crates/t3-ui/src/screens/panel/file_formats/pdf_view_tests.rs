@@ -7,7 +7,7 @@ use crate::screens::panel::file_formats::pdf_page::PageSize;
 
 fn page(text: &str, width: f32, height: f32) -> PageWords {
     PageWords {
-        size: PageSize::checked(width, height).expect("size"),
+        size: PageSize { width, height },
         text: text.to_owned(),
     }
 }

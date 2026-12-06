@@ -507,6 +507,7 @@ mod boot_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod awaited_tests {
     use super::*;

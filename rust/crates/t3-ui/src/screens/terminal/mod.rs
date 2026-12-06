@@ -6,5 +6,6 @@ pub mod emulator;
 pub mod input;
 pub mod session;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod drawer_tests;

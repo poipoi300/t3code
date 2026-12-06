@@ -41,21 +41,21 @@ pub(in crate::screens) struct EditCitation {
     pub toggle: Rc<CitationTrigger>,
     pub attach_trigger: Rc<CitationTrigger>,
     pub resume: Rc<ResumeComposer>,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub comment: Rc<ProbeComment>,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub pencil: Option<Stored<Option<ElementRef>>>,
 }
 type Submit = Rc<dyn Fn(ComposerSnapshot, ComposerDispatchMode) -> bool>;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 type ProbeComment = dyn Fn(Option<String>) -> Option<String>;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 type ProbeSave = Rc<dyn Fn()>;
 
 // Exercise Save before rewrite effects and give the mounted pencil keyboard focus.
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 pub(super) struct CitationEditorProbe {
     pub save: Stored<Option<ProbeSave>>,
@@ -239,7 +239,7 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
             }
         })
     };
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     if let Some(CitationEditorProbe { save: probe, .. }) = use_context() {
         let save = finish.clone();
         probe.replace(Some(Rc::new(move || save(CommentAction::Save))));
@@ -332,18 +332,20 @@ pub(super) fn composer_citation_editor<P: Platform + Clone + 'static>(
         toggle: Rc::new(toggle),
         attach_trigger: Rc::new(attach_trigger),
         resume: Rc::new(resume),
-        #[cfg(test)]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         comment: {
             let comments = comments.clone();
             Rc::new(move |draft| {
                 let open = comments.snapshot()?;
                 if let Some(draft) = draft {
-                    comments.draft_changed(&open.key, draft).unwrap();
+                    comments
+                        .draft_changed(&open.key, draft)
+                        .expect("the open citation accepts a draft");
                 }
                 Some(open.citation.text.clone())
             })
         },
-        #[cfg(test)]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         pencil: use_context::<CitationEditorProbe>().map(|probe| probe.pencil),
     });
     let focused = signal(false);

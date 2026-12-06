@@ -499,6 +499,7 @@ pub(super) fn controls(input: ControlsInput) -> AnyElement {
         .into_element()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,7 @@
 //! Command output through the work row and the environment's streaming RPC.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::rc::Rc;
 
 use futures::FutureExt;

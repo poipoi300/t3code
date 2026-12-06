@@ -813,6 +813,7 @@ fn mode_icon(mode: RuntimeMode) -> Icon {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;

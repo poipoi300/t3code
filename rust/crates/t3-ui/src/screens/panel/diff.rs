@@ -1651,6 +1651,7 @@ fn diff_file_header(
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 #[path = "diff_production_tests.rs"]
 mod production_tests;

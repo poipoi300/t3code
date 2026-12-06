@@ -1118,6 +1118,7 @@ fn a_part_named_again_and_again_is_charged_for_every_read() {
 
 /// The reader's bounds on a page are what the host takes from a helper, so a document that
 /// presses each of them still crosses.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_largest_pages_the_reader_makes_cross_the_helper_wire() {
     use super::super::wire;

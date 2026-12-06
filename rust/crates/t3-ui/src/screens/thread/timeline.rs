@@ -948,6 +948,7 @@ fn plan_context(key: &ThreadKey) -> PlanContext {
     context
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 #[path = "timeline_tests.rs"]
 mod tests;

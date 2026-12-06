@@ -417,10 +417,13 @@ pub(super) fn selection_toolbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_engine::{EngineConfig, Root};
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_testing::Headless;
     use t3_client::types::{EnvironmentId, ThreadId};
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn CitationPendingFixture() -> impl IntoElement {
         let origin = ThreadKey {
@@ -582,6 +585,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn citation_pending_jump_expires_after_leaving_an_unmounted_destination() {
         let mut app = Headless::start(EngineConfig {

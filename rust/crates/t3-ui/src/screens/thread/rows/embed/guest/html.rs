@@ -641,6 +641,7 @@ pub(crate) fn html_document_with(
         .child(images.map(page_image_dialog))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

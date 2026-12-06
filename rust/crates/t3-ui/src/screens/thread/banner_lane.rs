@@ -477,6 +477,7 @@ fn branch_confirmation(
     }).into_element()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod restore_tests {
     use super::*;

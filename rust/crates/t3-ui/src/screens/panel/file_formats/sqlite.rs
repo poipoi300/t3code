@@ -362,7 +362,7 @@ fn without_rowid(sql: &str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl Database {
     /// Runs `statement` and counts what it returns: how the tests make the helper do work that
     /// the code itself no longer asks of SQLite (the old table listing), to show the helper's
@@ -699,6 +699,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_helper_computes_generated_columns() {
         let database =
@@ -709,6 +710,7 @@ mod tests {
         assert_eq!(page.rows, [["1", "2", "4", "8"]]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_statement_that_compiles_past_the_instruction_limit_is_refused() {
         // 2^20 reads of `a`: about 3 million instructions, which compiles and runs without the
@@ -748,9 +750,12 @@ mod tests {
         // limit covers it there, so the helper still reads values up to 50 MiB.
         let bytes = super::super::hostile::looped_overflow(50, 1024 * 1024);
         assert_eq!(bytes.len(), 3 * 4096);
-        let isolated = Database::open_isolated(&bytes, &forever()).expect("opens");
-        let page = isolated.page(0, 0, &forever()).expect("the helper's limit");
-        assert_eq!(page.rows[0], vec!["x".repeat(1024); 50]);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let isolated = Database::open_isolated(&bytes, &forever()).expect("opens");
+            let page = isolated.page(0, 0, &forever()).expect("the helper's limit");
+            assert_eq!(page.rows[0], vec!["x".repeat(1024); 50]);
+        }
         let outcome = first_page(bytes, "t");
         assert!(
             matches!(outcome, Err(DatabaseError::TooComplex)),

@@ -453,6 +453,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     mod identity_tests {
         use crate::theme::{ThemeChoice, has_theme_id, install};
         use nsh_core::prelude::*;

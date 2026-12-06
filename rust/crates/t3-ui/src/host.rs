@@ -154,6 +154,7 @@ pub fn code_highlighter() -> Option<nsh_base::text_view::CodeHighlighter> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn SettingsPlatformFixture() -> impl IntoElement {
         let platform = settings_search_platform();
@@ -163,6 +164,7 @@ mod tests {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn settings_platform_reports_desktop_windows_and_hosted_release() {
         use nsh_engine::{EngineConfig, Root};

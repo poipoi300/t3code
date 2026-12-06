@@ -392,6 +392,7 @@ mod relationships;
 use pane::pane;
 use relationships::relationship_list;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 #[path = "side_chat_tests.rs"]
 mod tests;

@@ -1321,6 +1321,7 @@ impl TimestampHost for UiTimestampHost {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn HostTimestampFixture() -> impl IntoElement {
         crate::theme::install(&Default::default());
@@ -1371,6 +1372,7 @@ mod tests {
             .child(assistant_timeline_row(row, context))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn host_timezone_is_forwarded_and_renders_its_non_utc_offset() {
         use nsh_engine::{EngineConfig, Root};

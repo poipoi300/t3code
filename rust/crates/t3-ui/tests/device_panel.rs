@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use futures::FutureExt;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};

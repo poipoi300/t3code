@@ -213,7 +213,7 @@ impl NodeView for ComposerChipNodeView {
                         let attach = edit.attach_trigger.clone();
                         let attach_pos = citation_position.clone();
                         let attach_source = source.clone();
-                        #[cfg(test)]
+                        #[cfg(all(test, not(target_arch = "wasm32")))]
                         if let Some(probe) = edit.pencil {
                             probe.replace(Some(anchor));
                         }
@@ -1918,6 +1918,7 @@ fn middle_truncate_attachment_name(name: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn UnknownMachine() -> impl IntoElement {
         use crate::runtime::{
@@ -1967,6 +1968,7 @@ mod tests {
             )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn unknown_machine_keeps_its_saved_label_and_explains_why_it_is_unavailable() {
         use nsh_engine::{EngineConfig, Root};

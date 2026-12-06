@@ -508,6 +508,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     mod editor {
         use nsh_engine::{EngineConfig, Root};
         use nsh_testing::Headless;

@@ -212,12 +212,18 @@ fn unavailable(title: String) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::screens::thread::rows::embed::GuestAvailability;
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_core::guest::GuestTermination;
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_engine::{EngineConfig, Root};
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_testing::Headless;
+    #[cfg(not(target_arch = "wasm32"))]
     use t3_client::thread_views::embedded_content::HtmlRenderReference;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn DocumentProbe() -> impl IntoElement {
         let state = GuestSession::new();
@@ -243,6 +249,7 @@ mod tests {
         text(SharedString::from("Guest probe finished"))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn first_document_messages_can_precede_load_and_later_documents_stop_the_mount() {
         let mut registry = Registry::new();
@@ -273,6 +280,7 @@ mod tests {
         assert!(!using_frame(Some(false), true));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn WaitsForPlatform() -> impl IntoElement {
         let resolved = signal(false);
@@ -298,6 +306,7 @@ mod tests {
             .child(html_document("https://x.test/p", page, links))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn NeverProvided() -> impl IntoElement {
         let page = HtmlRenderReference {
@@ -314,6 +323,7 @@ mod tests {
 
     /// A page that forgets `provide_guest_availability` shows no guest at all, rather than one
     /// that claims the page's credentials as if no other could share them.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn no_guest_is_mounted_by_a_page_that_never_asked_what_guests_can_do() {
         let mut registry = Registry::new();
@@ -332,6 +342,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn no_guest_is_mounted_before_the_platform_has_said_how_guests_share_credentials() {
         let mut registry = Registry::new();

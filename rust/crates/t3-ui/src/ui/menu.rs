@@ -1295,6 +1295,7 @@ mod tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod initial_focus_tests {
     use super::*;

@@ -1054,6 +1054,7 @@ pub fn dialog_panel<M>(state: DialogState, children: impl IntoChild<M>) -> impl 
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod modal_tests {
     use super::*;

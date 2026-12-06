@@ -111,7 +111,7 @@ pub struct ApprovalContext {
     pub pending: Memo<Shared<ApprovalMap>>,
     pub state: ApprovalRowsState,
     pub services: Option<ApprovalServices>,
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     derivations: Stored<usize>,
 }
 impl ApprovalContext {
@@ -154,10 +154,10 @@ impl ApprovalContext {
                 });
             });
         });
-        #[cfg(test)]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         let derivations = stored(0usize);
         let pending = computed(move || {
-            #[cfg(test)]
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             derivations.with(|count| *count += 1);
             let pending = projection.with(|projection| {
                 Shared(projection.as_ref().map_or_else(Rc::default, |projection| {
@@ -182,7 +182,7 @@ impl ApprovalContext {
                 );
                 services
             },
-            #[cfg(test)]
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             derivations,
         }
     }
@@ -728,6 +728,7 @@ pub fn child_thread_approvals(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

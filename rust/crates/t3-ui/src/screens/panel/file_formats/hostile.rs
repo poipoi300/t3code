@@ -230,6 +230,7 @@ pub(super) fn looped_overflow(columns: usize, bytes: usize) -> Vec<u8> {
 }
 
 /// A PDF of the numbered `objects`, object 1 its catalog, with a correct cross-reference table.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn pdf(objects: &[(usize, Vec<u8>)]) -> Vec<u8> {
     let mut body = b"%PDF-1.7\n".to_vec();
     let size = objects.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
@@ -251,6 +252,7 @@ pub(super) fn pdf(objects: &[(usize, Vec<u8>)]) -> Vec<u8> {
     body
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn pdf_stream(dictionary: &str, data: &[u8]) -> Vec<u8> {
     let mut object = format!("<< {dictionary} /Length {} >>\nstream\n", data.len()).into_bytes();
     object.extend(data);
@@ -259,6 +261,7 @@ pub(super) fn pdf_stream(dictionary: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// One 200 × 200 point page drawing `content` with `resources`, plus `extra` objects from 5 up.
+#[cfg(target_os = "linux")]
 pub(super) fn one_page_pdf(
     resources: &str,
     content: Vec<u8>,
@@ -278,6 +281,7 @@ pub(super) fn one_page_pdf(
     pdf(&objects)
 }
 
+#[cfg(target_os = "linux")]
 fn deflate(chunks: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
     use std::io::Write as _;
 
@@ -289,6 +293,7 @@ fn deflate(chunks: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
 }
 
 /// A few megabytes whose page content inflates to about 1 GiB of path operators.
+#[cfg(target_os = "linux")]
 pub(super) fn pdf_content_bomb() -> Vec<u8> {
     let operators = b"0 0 m 100 100 l S\n".repeat(60_000);
     let data = deflate(std::iter::repeat_n(operators, 1000));
@@ -300,6 +305,7 @@ pub(super) fn pdf_content_bomb() -> Vec<u8> {
 }
 
 /// Forms that each draw the next ten times, twelve deep: 10^11 paths from 3 KB.
+#[cfg(target_os = "linux")]
 pub(super) fn pdf_form_fan_out() -> Vec<u8> {
     let forms = (0..12)
         .map(|level| {
@@ -325,6 +331,7 @@ pub(super) fn pdf_form_fan_out() -> Vec<u8> {
 }
 
 /// Structures that refer to themselves or nest without end, by name.
+#[cfg(target_os = "linux")]
 pub(super) fn pdf_cycles() -> Vec<(&'static str, Vec<u8>)> {
     let page_tree = pdf(&[
         (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),

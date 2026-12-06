@@ -1854,6 +1854,7 @@ fn composer_editor_classes(placeholder_class_name: &str) -> RichEditorClasses {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn CodeLanguageSearch() -> impl IntoElement {
         crate::theme::install(&crate::theme::ThemeChoice::default());
@@ -1871,6 +1872,7 @@ mod tests {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn code_language_picker_shows_no_matches_and_resets_on_close() {
         use nsh_engine::{EngineConfig, Root};

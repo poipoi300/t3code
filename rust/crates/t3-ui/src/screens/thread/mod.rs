@@ -60,5 +60,6 @@ impl ActivitySurfaces {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod activity_tests;

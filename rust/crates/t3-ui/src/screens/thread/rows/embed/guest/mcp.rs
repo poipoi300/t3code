@@ -770,6 +770,7 @@ fn fullscreen_chrome<P: Platform + Clone + 'static>(
         ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,20 +831,6 @@ mod tests {
             saving: signal(false),
             pin: use_context::<FullscreenPin>(),
         }
-    }
-
-    #[test]
-    fn the_sandbox_capability_does_not_offer_frames_the_asset_route_refuses() {
-        let csp = json!({"connectDomains":["https://api.example"],"frameDomains":["https://embed.example"],
-            "baseUriDomains":["https://base.example"]});
-        let permissions = json!({"camera":{}});
-        assert_eq!(
-            host_sandbox(Some(csp), Some(permissions.clone())),
-            json!({"csp":{"connectDomains":["https://api.example"],"baseUriDomains":["https://base.example"]},
-                "permissions":permissions})
-        );
-        assert_eq!(host_sandbox(Some(json!("nope")), None), json!({}));
-        assert_eq!(host_sandbox(None, None), json!({}));
     }
 
     // The host closes its generation before it reports `Disposed`; the frame must still show that
@@ -1685,4 +1672,19 @@ mod tests {
         app.wait_for("text:Downloads finished")
             .expect("download assertions passed");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_sandbox_capability_does_not_offer_frames_the_asset_route_refuses() {
+    let csp = json!({"connectDomains":["https://api.example"],"frameDomains":["https://embed.example"],
+        "baseUriDomains":["https://base.example"]});
+    let permissions = json!({"camera":{}});
+    assert_eq!(
+        host_sandbox(Some(csp), Some(permissions.clone())),
+        json!({"csp":{"connectDomains":["https://api.example"],"baseUriDomains":["https://base.example"]},
+            "permissions":permissions})
+    );
+    assert_eq!(host_sandbox(Some(json!("nope")), None), json!({}));
+    assert_eq!(host_sandbox(None, None), json!({}));
 }

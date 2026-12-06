@@ -82,7 +82,7 @@ pub(super) struct Limits {
 
 impl Limits {
     /// The helper's budget.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) const HELPER: Self = Self {
         file_bytes: MAX_BYTES,
         expanded_bytes: MAX_BYTES,

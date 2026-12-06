@@ -3,6 +3,8 @@
 //! to a native host client, so this mounts what it mounts: `screen_for` inside the command
 //! palette.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,

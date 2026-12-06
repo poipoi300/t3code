@@ -997,6 +997,7 @@ mod tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod thread_panel_parity {
     use super::*;

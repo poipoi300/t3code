@@ -1,5 +1,6 @@
 //! The Device tab, from discovering hosts to opening a thread's device session.
 mod controls;
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 #[path = "device/panel_tests.rs"]
 mod device_panel;

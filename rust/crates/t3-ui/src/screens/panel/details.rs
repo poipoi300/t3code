@@ -6,6 +6,7 @@ pub(super) mod pull_requests;
 mod servers;
 mod usage;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 #[path = "details/tests.rs"]
 mod section_tests;

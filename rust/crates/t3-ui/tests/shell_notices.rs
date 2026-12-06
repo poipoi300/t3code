@@ -1,4 +1,7 @@
 //! S13 through App's mounted toast host, with scripted RPC sockets, storage and a manual clock.
+
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::{
     rc::Rc,
     time::{Duration, SystemTime},

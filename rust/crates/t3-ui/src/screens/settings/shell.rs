@@ -2602,6 +2602,7 @@ fn setting_inheritance(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod outcome_tests {
     use super::*;
@@ -2834,6 +2835,7 @@ mod outcome_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod search_reveal_tests {
     use super::*;

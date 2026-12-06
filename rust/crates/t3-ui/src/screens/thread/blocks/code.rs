@@ -1498,6 +1498,7 @@ mod tests {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn SharedQueueFixture() -> impl IntoElement {
         let owner = Owner::current();
@@ -1515,6 +1516,7 @@ mod tests {
         }))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn fences_created_by_the_timeline_owner_share_one_worker() {
         let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {

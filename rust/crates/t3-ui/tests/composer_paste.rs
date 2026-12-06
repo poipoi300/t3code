@@ -4,6 +4,8 @@
 //! The clipboard side is what the palette's "Copy thread" writes (`palette_service`'s
 //! `thread_chip_fragment` and `clipboard_html`), so a round trip is the real producer's output.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 

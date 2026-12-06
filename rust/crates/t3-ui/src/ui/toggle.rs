@@ -637,6 +637,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn ClassChecks() -> impl IntoElement {
         theme::install(&theme::ThemeChoice::default());
@@ -717,6 +718,7 @@ mod tests {
             .test_id("toggle-class-checks-passed")
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pressed_presence_and_every_resolved_toggle_and_joined_variant_parse() {
         let mut app =

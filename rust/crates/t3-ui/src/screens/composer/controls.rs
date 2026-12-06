@@ -457,15 +457,19 @@ fn draft_context_permissions_for<P: Platform + Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_engine::{EngineConfig, Root};
+    #[cfg(not(target_arch = "wasm32"))]
     use nsh_testing::Headless;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[derive(Clone, PartialEq, Props)]
     struct FixtureProps {
         width: f32,
         context: bool,
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn PermissionControls(props: FixtureProps) -> impl IntoElement {
         crate::theme::install(&crate::theme::ThemeChoice::default());
@@ -508,6 +512,7 @@ mod tests {
             .child(text(move || t(runtime_mode_label(&current.get()))))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn measured_footer_overflow_chooses_permissions() {
         for (width, compact) in [(191.0, true), (193.0, false), (300.0, false)] {
@@ -537,6 +542,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn draft_permissions_chip_remains_available_when_the_mode_returns_to_default() {
         let mut app = Headless::start(EngineConfig {

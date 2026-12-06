@@ -1773,6 +1773,7 @@ fn surface_icon(surface: ReadSignal<Surface>, registry: PanelRegistry) -> impl I
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn AddSurfaceMenuProbe() -> impl IntoElement {
         let host = PanelHost::new(PanelStore::default(), |_| {});
@@ -1798,6 +1799,7 @@ mod tests {
         right_panel_tabs(host, thread, registry, view())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn add_surface_menu_uses_web_reasons_and_keeps_custom_side_chat_reason() {
         use nsh_engine::{EngineConfig, Root};
@@ -1820,6 +1822,7 @@ mod tests {
         assert!(app.screen().shows("Custom side chat reason"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[component]
     fn BrowserTabCloseProbe() -> impl IntoElement {
         let host = PanelHost::new(PanelStore::default(), |_| {});
@@ -1860,6 +1863,7 @@ mod tests {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn close_probe_button(
         close: impl Fn() + 'static,
         log: Signal<Vec<String>>,
@@ -1876,6 +1880,7 @@ mod tests {
             }))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn tab_and_menu_close_release_scoped_browser_tabs_once() {
         use nsh_engine::{EngineConfig, Root};

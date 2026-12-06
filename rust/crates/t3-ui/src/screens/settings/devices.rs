@@ -484,6 +484,7 @@ fn error(title: &'static str, description: String) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

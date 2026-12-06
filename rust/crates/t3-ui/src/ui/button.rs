@@ -326,6 +326,7 @@ mod tests {
         assert_eq!(ButtonSize::Compact.height(&large), 28.0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     mod custom_content {
         use super::super::*;
         use nsh_engine::{EngineConfig, Root};
