@@ -91,6 +91,18 @@ async fn lock(file: &File, deadline: Instant) -> Result<(), GitError> {
     }
 }
 
+/// Waits before another attempt at a keep that changed under this capture, or fails once
+/// `deadline` has passed.
+async fn retry(deadline: Instant) -> Result<(), GitError> {
+    if Instant::now() >= deadline {
+        return Err(GitError::Unavailable(
+            "Another writer kept replacing a checkpoint pack keep.".into(),
+        ));
+    }
+    tokio::time::sleep(LOCK_POLL).await;
+    Ok(())
+}
+
 /// Removes keeps and staging directories whose capture exited without removing them.
 fn remove_abandoned(pack_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(pack_dir) else {
@@ -160,14 +172,33 @@ async fn acquire_keep(
             Err(error) => return Err(error.into()),
         }
         drop(file);
+        // Git treats only an entry it can reach as a keep, and only T3 Code's own regular
+        // files can be adopted, so any other entry under this name fails the capture.
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(GitError::Unavailable(
+                    "A pack keep in the repository is not a regular file.".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                retry(deadline).await?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
         let mut existing = match File::open(&path) {
             Ok(existing) => existing,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                retry(deadline).await?;
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         // A live capture holds this lock until it has published its ref and removed its keep.
         lock(&existing, deadline).await?;
         if !same_file(&path, &existing) {
+            retry(deadline).await?;
             continue;
         }
         let mut contents = Vec::new();

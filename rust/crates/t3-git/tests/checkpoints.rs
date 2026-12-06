@@ -385,6 +385,91 @@ async fn a_pack_keep_held_by_another_writer_is_awaited_adopted_or_respected() ->
 }
 
 #[cfg(target_os = "linux")]
+// A spinning capture would starve a single-threaded runtime, so the timeout needs a second worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_keep_that_is_not_a_regular_file_fails_the_capture_instead_of_spinning() -> TestResult
+{
+    for kind in ["dangling symlink", "symlink to a file", "directory"] {
+        let repo = Repository::new().await?;
+        repo.write("base", "base\n")?;
+        repo.commit("base").await?;
+        for i in 0..64 {
+            repo.write(&format!("file-{i:03}"), format!("{kind} {i}\n"))?;
+        }
+        let (git, gates) = staging::gated(&repo.git, "pack-objects").await?;
+        let reference = checkpoint_ref("odd-keep", 0);
+        let target = reference.clone();
+        let mut capture = tokio::spawn(async move { git.capture_checkpoint(&target).await });
+        let pack_gate = staging::hold(&gates, &mut capture).await?;
+
+        // Name the pack the capture is about to write by packing its staged objects the same way.
+        let pack_dir = repo.root().join(".git/objects/pack");
+        let [stage] = staging::leftovers(&repo)?
+            .try_into()
+            .map_err(|names| format!("{kind}: one staging directory expected: {names:?}"))?;
+        let probe = repo.temp.path().join("probe");
+        std::fs::create_dir(&probe)?;
+        let name = repo
+            .git
+            .execute(
+                &[
+                    "pack-objects",
+                    "--local",
+                    "--revs",
+                    "--pack-loose-unreachable",
+                    "--keep-unreachable",
+                    "--non-empty",
+                    "--window=0",
+                    "--no-write-bitmap-index",
+                    probe.join("pack").to_str().ok_or("probe path")?,
+                ],
+                ExecuteOptions {
+                    env: [
+                        (
+                            "GIT_OBJECT_DIRECTORY".into(),
+                            Some(pack_dir.join(&stage).into_os_string()),
+                        ),
+                        (
+                            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                            Some(repo.root().join(".git/objects").into_os_string()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    stdin: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .stdout_text();
+        let keep = pack_dir.join(format!("pack-{}.keep", name.trim()));
+        match kind {
+            "dangling symlink" => {
+                std::os::unix::fs::symlink(repo.temp.path().join("missing"), &keep)?;
+            }
+            "symlink to a file" => {
+                let elsewhere = repo.temp.path().join("elsewhere.keep");
+                std::fs::write(&elsewhere, "t3code checkpoint capture\n")?;
+                std::os::unix::fs::symlink(&elsewhere, &keep)?;
+            }
+            _ => std::fs::create_dir(&keep)?,
+        }
+        staging::release(pack_gate).await?;
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), &mut capture)
+            .await
+            .map_err(|_| format!("{kind}: the capture never finished"))??;
+        assert!(outcome.is_err(), "{kind}: {outcome:?}");
+        assert!(!repo.git.has_checkpoint(&reference).await?, "{kind}");
+        assert!(
+            std::fs::symlink_metadata(&keep).is_ok(),
+            "{kind}: the capture removed an entry it did not write"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn large_capture_installs_every_pack_that_user_settings_produce() -> TestResult {
     let repo = Repository::new().await?;
