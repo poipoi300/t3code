@@ -9,6 +9,7 @@
 //! each are shown; the rest are counted into the "more on GitHub" links, as TypeScript counts the
 //! entries the feed already left out.
 
+use crate::view_logic::JsTrim;
 use t3_contracts::ipc::{DesktopUpdateReleaseNoteSchema, DesktopUpdateStateSchema};
 use t3_contracts::settings::WireNumber;
 
@@ -127,11 +128,7 @@ pub fn release_history_url(repository: Option<&str>) -> String {
 /// release; what is kept is percent-encoded (`encodeURIComponent`) into one path segment.
 pub fn release_url(version: Option<&str>, repository: Option<&str>) -> Option<String> {
     let version = version.filter(|v| v.len() <= MAX_RELEASE_NOTE_LABEL_BYTES)?;
-    // `String.prototype.trim`: Unicode white space and a byte-order mark, but not U+0085.
-    let version = Some(
-        version.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')),
-    )
-    .filter(|v| !v.is_empty())?;
+    let version = Some(version.js_trim()).filter(|v| !v.is_empty())?;
     if version
         .chars()
         .any(|c| unsafe_char(c, false) || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -182,19 +179,23 @@ fn is_noncharacter(c: char) -> bool {
 /// removed again here, with the same rules as the field's and no length bound.
 pub fn strip_decoded(text: &str, keep_newlines: bool) -> String {
     text.chars()
-        .filter_map(|c| {
-            let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
-                '\n'
-            } else {
-                c
-            };
-            if unsafe_char(c, keep_newlines) {
-                c.is_control().then_some(' ')
-            } else {
-                Some(c)
-            }
-        })
+        .filter_map(|c| clean_char(c, keep_newlines))
         .collect()
+}
+
+/// One character of a note as shown: carriage returns and Unicode line and paragraph separators
+/// break a line as `\n` does, controls become spaces and other unsafe characters are dropped.
+fn clean_char(c: char, keep_newlines: bool) -> Option<char> {
+    let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
+        '\n'
+    } else {
+        c
+    };
+    if unsafe_char(c, keep_newlines) {
+        c.is_control().then_some(' ')
+    } else {
+        Some(c)
+    }
 }
 
 /// `text` with unsafe characters removed (controls become spaces) and cut to `limit` bytes at a
@@ -202,18 +203,7 @@ pub fn strip_decoded(text: &str, keep_newlines: bool) -> String {
 pub fn bound_text(text: &str, limit: usize, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(text.len().min(limit + 3));
     let mut cut = false;
-    for c in text.chars() {
-        // Carriage returns and Unicode line and paragraph separators break a line as `\n` does.
-        let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
-            '\n'
-        } else {
-            c
-        };
-        let c = if unsafe_char(c, keep_newlines) {
-            if c.is_control() { ' ' } else { continue }
-        } else {
-            c
-        };
+    for c in text.chars().filter_map(|c| clean_char(c, keep_newlines)) {
         if out.len() + c.len_utf8() > limit {
             cut = true;
             break;
@@ -690,6 +680,57 @@ mod tests {
             strip_decoded("a\u{2028}b\u{2029}c\nd\u{7}e", false),
             "a b c d e"
         );
+    }
+
+    /// `release_url` trims with the shared `JsTrim`, and `strip_decoded` shares `bound_text`'s
+    /// per-character filter. The private copies they replaced, kept here as references, agree
+    /// with them on every code point (U+0085 and the byte-order mark included).
+    #[test]
+    fn the_shared_helpers_match_the_copies_they_replaced_on_every_code_point() {
+        fn old_trim(text: &str) -> &str {
+            text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+        }
+        fn old_strip_decoded(text: &str, keep_newlines: bool) -> String {
+            text.chars()
+                .filter_map(|c| {
+                    let c = if matches!(c, '\r' | '\u{2028}' | '\u{2029}') {
+                        '\n'
+                    } else {
+                        c
+                    };
+                    if unsafe_char(c, keep_newlines) {
+                        c.is_control().then_some(' ')
+                    } else {
+                        Some(c)
+                    }
+                })
+                .collect()
+        }
+        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+            let text = format!("{c}x{c}");
+            assert_eq!(
+                text.js_trim(),
+                old_trim(&text),
+                "trim of U+{:04X}",
+                c as u32
+            );
+            for keep_newlines in [false, true] {
+                let expected = old_strip_decoded(&text, keep_newlines);
+                assert_eq!(
+                    strip_decoded(&text, keep_newlines),
+                    expected,
+                    "strip_decoded of U+{:04X}",
+                    c as u32
+                );
+                // `bound_text` without a bound is the field filter `strip_decoded` repeats.
+                assert_eq!(
+                    bound_text(&text, usize::MAX / 2, keep_newlines),
+                    expected,
+                    "bound_text of U+{:04X}",
+                    c as u32
+                );
+            }
+        }
     }
 
     #[test]
