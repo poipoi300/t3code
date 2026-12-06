@@ -4,6 +4,7 @@ use std::{
     fs,
     path::Path,
     sync::{Arc, Barrier},
+    time::Duration,
 };
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -486,22 +487,34 @@ fn empty_ledger_left_by_an_interrupted_bootstrap_can_start_fresh() {
 
 #[test]
 fn concurrent_migration_runners_resume_after_the_winner() {
+    const LOCK_WAIT: Duration = Duration::from_secs(60);
+    const RUNNERS: usize = 4;
+
     let temporary = TempDir::new().unwrap();
     let path = temporary.path().join("racing.sqlite");
     let seed = Connection::open(&path).unwrap();
     seed_ts_head(&seed, 80, include_str!("../sql/head-80.sql"));
     drop(seed);
-    let barrier = Arc::new(Barrier::new(4));
+    let connections: Vec<_> = (0..RUNNERS)
+        .map(|_| {
+            let connection = Connection::open(&path).unwrap();
+            // A commit on a busy disk can hold the write lock past rusqlite's 5 s default.
+            connection.busy_timeout(LOCK_WAIT).unwrap();
+            connection
+        })
+        .collect();
+    let barrier = Arc::new(Barrier::new(RUNNERS));
     let applied = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let path = &path;
+        let handles: Vec<_> = connections
+            .into_iter()
+            .map(|mut connection| {
                 let barrier = barrier.clone();
                 scope.spawn(move || {
-                    let mut connection = Connection::open(path).unwrap();
                     barrier.wait();
                     migrations::run_migrations(&mut connection, None)
-                        .unwrap()
+                        .unwrap_or_else(|error| {
+                            panic!("migration runner failed (SQLite lock wait limit {LOCK_WAIT:?}): {error:?}")
+                        })
                         .len()
                 })
             })
