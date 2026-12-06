@@ -3,8 +3,8 @@
 use std::{
     fs,
     path::Path,
-    sync::{Arc, Barrier},
-    time::Duration,
+    sync::{Arc, Barrier, mpsc},
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -488,6 +488,7 @@ fn empty_ledger_left_by_an_interrupted_bootstrap_can_start_fresh() {
 #[test]
 fn concurrent_migration_runners_resume_after_the_winner() {
     const LOCK_WAIT: Duration = Duration::from_secs(60);
+    const RUNNER_WAIT: Duration = Duration::from_secs(70);
     const RUNNERS: usize = 4;
 
     let temporary = TempDir::new().unwrap();
@@ -504,26 +505,38 @@ fn concurrent_migration_runners_resume_after_the_winner() {
         })
         .collect();
     let barrier = Arc::new(Barrier::new(RUNNERS));
-    let applied = std::thread::scope(|scope| {
-        let handles: Vec<_> = connections
-            .into_iter()
-            .map(|mut connection| {
-                let barrier = barrier.clone();
-                scope.spawn(move || {
-                    barrier.wait();
-                    migrations::run_migrations(&mut connection, None)
-                        .unwrap_or_else(|error| {
-                            panic!("migration runner failed (SQLite lock wait limit {LOCK_WAIT:?}): {error:?}")
-                        })
-                        .len()
+    let (completed, results) = mpsc::channel();
+    let deadline = Instant::now() + RUNNER_WAIT;
+    for mut connection in connections {
+        let barrier = barrier.clone();
+        let completed = completed.clone();
+        // A runner stuck inside SQLite must be able to outlive the test's deadline.
+        drop(std::thread::spawn(move || {
+            barrier.wait();
+            let result =
+                migrations::run_migrations(&mut connection, None).map(|applied| applied.len());
+            drop(connection);
+            let _ = completed.send(result);
+        }));
+    }
+    drop(completed);
+    let results: Vec<_> = (0..RUNNERS)
+        .map(|finished| {
+            results
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "only {finished} of {RUNNERS} migration runners reported within {RUNNER_WAIT:?}: {error}"
+                    )
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .sum::<usize>()
-    });
+        })
+        .collect();
+    let applied = results
+        .into_iter()
+        .sum::<Result<usize, _>>()
+        .unwrap_or_else(|error| {
+            panic!("migration runner failed (SQLite lock wait limit {LOCK_WAIT:?}): {error:?}")
+        });
     assert_eq!(applied, (migrations::LATEST_HEAD - 80) as usize);
     assert_head_schema(&Connection::open(path).unwrap());
 }
