@@ -13,6 +13,7 @@
 //! staging directory) from a live one by taking the lock, and removes it. Keeps without
 //! the marker belong to Git or to the user and are never removed.
 
+use super::INDEX_CONFIG;
 use crate::{ExecuteOptions, Git, GitError};
 use std::{
     fs::{File, TryLockError},
@@ -24,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use t3_process::Environment;
+use t3_process::{Environment, ProcessOutput};
 
 /// Fewer new paths than this keep Git's loose-object writes.
 const PACK_MIN_PATHS: usize = 64;
@@ -189,8 +190,7 @@ impl Git {
     pub(super) async fn checkpoint_blob_stage(
         &self,
         common: &Path,
-        config: &[&str],
-        add: &[&str],
+        tracked_only: bool,
         commit_env: &Environment,
     ) -> Result<Option<BlobStage>, GitError> {
         if ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]
@@ -206,7 +206,7 @@ impl Git {
         let objects = common.join("objects");
         let pack_dir = objects.join("pack");
         remove_abandoned(&pack_dir);
-        if !self.many_new_paths(config, add, commit_env).await? {
+        if !self.many_new_paths(tracked_only, commit_env).await? {
             return Ok(None);
         }
 
@@ -248,37 +248,76 @@ impl Git {
         }))
     }
 
-    /// Asks `git add --dry-run` how many paths the capture stages.
+    /// Counts the paths `git add` would hash, without running clean filters on them. Only
+    /// racily clean index entries have their contents read, as `git add` does again.
     async fn many_new_paths(
         &self,
-        config: &[&str],
-        add: &[&str],
+        tracked_only: bool,
         commit_env: &Environment,
     ) -> Result<bool, GitError> {
-        let mut probe = config.to_vec();
-        probe.extend(["add", "--dry-run"]);
-        probe.extend_from_slice(&add[1..]);
-        let planned = self
-            .execute(
-                &probe,
-                ExecuteOptions {
-                    capture: true,
-                    allow_nonzero: true,
-                    env: commit_env.clone(),
-                    max_output_bytes: 16 * 1024,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(planned.code == Some(0)
-            && (planned.stdout_truncated
-                || planned
-                    .stdout
-                    .split(|&byte| byte == b'\n')
-                    .filter(|line| line.starts_with(b"add '"))
-                    .take(PACK_MIN_PATHS)
-                    .count()
-                    >= PACK_MIN_PATHS))
+        let list = |command: &'static [&'static str]| {
+            let mut args = INDEX_CONFIG.to_vec();
+            args.extend(command);
+            async move {
+                self.execute(
+                    &args,
+                    ExecuteOptions {
+                        capture: true,
+                        allow_nonzero: true,
+                        env: commit_env.clone(),
+                        max_output_bytes: 16 * 1024,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        };
+        let changed = list(&[
+            "diff-files",
+            "--name-only",
+            "-z",
+            "--ignore-submodules",
+            "--diff-filter=d",
+            "--",
+            ".",
+        ]);
+        let untracked = async {
+            if tracked_only {
+                Ok(None)
+            } else {
+                list(&[
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    ".",
+                ])
+                .await
+                .map(Some)
+            }
+        };
+        let (changed, untracked) = tokio::try_join!(changed, untracked)?;
+        let mut paths = 0;
+        for output in std::iter::once(&changed).chain(untracked.as_ref()) {
+            let ProcessOutput {
+                code,
+                stdout,
+                stdout_truncated,
+                ..
+            } = output;
+            if *code != Some(0) {
+                return Ok(false);
+            }
+            if *stdout_truncated {
+                return Ok(true);
+            }
+            paths += stdout
+                .split(|&byte| byte == 0)
+                .filter(|path| !path.is_empty())
+                .count();
+        }
+        Ok(paths >= PACK_MIN_PATHS)
     }
 
     /// Packs the staged objects and installs the pack behind owned keeps. Every staged

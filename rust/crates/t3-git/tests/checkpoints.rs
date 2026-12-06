@@ -531,6 +531,41 @@ async fn interrupted_capture_child() -> TestResult {
     Err("the interrupted capture finished".into())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_capture_runs_clean_filters_once_per_path() -> TestResult {
+    let repo = Repository::new().await?;
+    let log = repo.temp.path().join("clean.log");
+    repo.command(&[
+        "config",
+        "filter.count.clean",
+        &format!("sh -c 'printf x >> \"$1\"; cat' clean '{}'", log.display()),
+    ])
+    .await?;
+    repo.write(".gitattributes", "*.txt filter=count\n")?;
+    repo.commit("base").await?;
+    for i in 0..64 {
+        repo.write(&format!("file-{i:03}.txt"), format!("filtered {i}\n"))?;
+    }
+    // Files from the same second as the index Git writes are racily clean, so write-tree
+    // would hash them again. Age them past it to count only the passes capture asks for.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = std::fs::read(&log).map_or(0, |log| log.len());
+    let reference = checkpoint_ref("filtered", 0);
+    repo.git.capture_checkpoint(&reference).await?;
+    assert_eq!(std::fs::read(&log)?.len() - before, 64);
+    let objects = repo.command(&["count-objects", "-v"]).await?;
+    assert!(
+        objects.lines().any(|line| line == "in-pack: 64"),
+        "{objects}"
+    );
+    assert_eq!(
+        repo.show(&reference, "file-063.txt").await?,
+        "filtered 63\n"
+    );
+    Ok(())
+}
+
 /// Run under the libc sync tracer (r1/m2-borrowed-sync.sh) to count the pack directory
 /// flush in the second capture, whose new paths only reuse blobs from an installed pack.
 #[cfg(target_os = "linux")]

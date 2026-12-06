@@ -619,7 +619,7 @@ impl Git {
         add.extend(["--", "."]);
         #[cfg(target_os = "linux")]
         let blob_stage = self
-            .checkpoint_blob_stage(&repository.common, &stage_args, &add, &commit_env)
+            .checkpoint_blob_stage(&repository.common, ignored, &commit_env)
             .await?;
         let stage_env = &commit_env;
         #[cfg(target_os = "linux")]
