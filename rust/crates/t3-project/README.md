@@ -103,7 +103,7 @@ Implemented does not mean every original acceptance test has been ported.
 | POST /api/projects/mutate; projects.mutate | ProjectService::mutate |
 | projects.ensureScratch / createNew | ManagedProjectFolders::ensure_scratch / create_new |
 | projects.createFromThread | ScratchThreadPromotion::create_from_thread |
-| projectClone.start | ProjectService::start_clone (authoritative hooks), or ProjectCloneTracker::start |
+| projectClone.start | `ProjectCloneTracker::start_with_destination`, reached only through t3-server's `start_project_clone`, which authorizes and canonicalizes the destination first |
 | projectClone.cancel / retry | ProjectCloneTracker::cancel / retry |
 | subscribeProjectClones | ProjectCloneTracker::subscribe_project_clones |
 | agentSessions.scan / import | AgentSessionScanner::scan / AgentSessionImporter::import |

@@ -95,12 +95,6 @@ impl ProjectService {
     pub fn clones(&self) -> &crate::clones::ProjectCloneTracker {
         &self.0.services.clones
     }
-    pub async fn start_clone(
-        &self,
-        input: t3_contracts::project_clone::ProjectCloneStartInput,
-    ) -> Result<t3_contracts::project_clone::ProjectCloneStartResult> {
-        self.clones().start(input, Arc::new(self.clone())).await
-    }
 
     async fn row(&self, id: &ProjectId, deleted: bool) -> Result<Option<ProjectRow>> {
         let id = id.clone();
