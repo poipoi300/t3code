@@ -57,7 +57,7 @@ use futures::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     rc::Rc,
 };
 use t3_contracts::orchestration_v2::OrchestrationV2CreationSource;
@@ -233,7 +233,7 @@ struct Inner<P: Platform + Clone + 'static> {
     composer_models: Rc<crate::thread_views::composer::model_service::ComposerModelState>,
     composer_resumes: crate::thread_views::composer::resume::Resumes,
     composer_updates: crate::services::updates::ServerUpdateService,
-    pending_outdated_updates: Rc<RefCell<BTreeSet<EnvironmentId>>>,
+    pending_outdated_updates: outdated_update::PendingOutdatedUpdates,
     composer_update_dismissals: crate::thread_views::composer::banners::UpdateDismissals,
     composer_feedback: crate::thread_views::composer::banners::FeedbackStore,
     composer_stash: Rc<crate::thread_views::composer::stash_service::PromptStashState>,
@@ -1887,6 +1887,11 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
                 .position(|entry| &entry.id == environment)
                 .map(|index| environments.remove(index))
         };
+        self.inner
+            .pending_outdated_updates
+            .borrow_mut()
+            .remove(environment);
+        self.inner.composer_updates.remove_environment(environment);
         // The driver publishes its last connection state while it stops; clear the store after.
         if let Some(finished) = removed.and_then(shut_down) {
             let _ = finished.await;

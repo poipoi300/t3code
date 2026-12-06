@@ -700,7 +700,7 @@ impl ServerUpdateService {
         result
     }
 }
-async fn until_removed<T>(
+pub(crate) async fn until_removed<T>(
     state: &super::resources::Resource<ServerUpdateState>,
     work: impl std::future::Future<Output = Result<T, ClientError>>,
 ) -> Result<T, ClientError> {

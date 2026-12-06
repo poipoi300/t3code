@@ -37,10 +37,6 @@ fn outdated(from: &str) -> Harness {
         descriptor["capabilities"]["serverSelfUpdate"] = json!("boot-service");
     });
     server.register("server.updateServer", CallKind::Unary);
-    server.reply(
-        "server.updateServer",
-        Ok(json!({"targetVersion":"1.1.0","method":"boot-service"})),
-    );
     let runtime = ClientRuntime::new(
         server.platform(),
         ClientStore::default(),
@@ -55,6 +51,52 @@ fn outdated(from: &str) -> Harness {
         server,
         runtime,
     }
+}
+
+#[test]
+fn removing_an_outdated_server_cancels_its_update_and_allows_repair() {
+    let mut h = outdated("1.0.0");
+    let _held_reply = h.server.defer_reply("server.updateServer");
+    let in_flight = h
+        .runtime
+        .update_outdated_server(&id(), "1.1.0".into(), Some("1.0.0".into()));
+    h.pool.run_until_stalled();
+    assert_eq!(h.server.calls("server.updateServer").len(), 1);
+
+    h.pool.run_until(h.runtime.remove(&id())).expect("removed");
+    h.pool
+        .run_until(h.runtime.pair(h.server.pairing()))
+        .expect("re-paired");
+    h.pool.run_until_stalled();
+    assert!(h.runtime.server_update_required(&id()));
+
+    h.server.reply(
+        "server.updateServer",
+        Ok(json!({"targetVersion":"1.1.0","method":"boot-service"})),
+    );
+    let mut after_repair =
+        h.runtime
+            .update_outdated_server(&id(), "1.1.0".into(), Some("1.0.0".into()));
+    h.pool.run_until_stalled();
+    assert_eq!(
+        h.server.calls("server.updateServer").len(),
+        2,
+        "stale reservation from removed environment must not block re-paired environment"
+    );
+    assert!(matches!(
+        settled(&mut h.pool, in_flight),
+        Err(ClientError::Cancelled)
+    ));
+    h.server.reset_descriptor();
+    h.server
+        .edit_descriptor(|descriptor| descriptor["serverVersion"] = json!("1.1.0"));
+    h.server
+        .edit_config(|config| config["environment"]["serverVersion"] = json!("1.1.0"));
+    h.server.host_platform().advance(2_000);
+    assert_eq!(
+        settled(&mut h.pool, &mut after_repair).expect("after repair updated"),
+        "1.1.0"
+    );
 }
 
 /// Runs `future` until nothing more can happen without the clock or the server; a refusal must
@@ -82,6 +124,10 @@ fn an_outdated_server_updates_over_a_bare_socket_and_connects() {
         OutdatedServer::Updatable {
             from: "1.0.0".into()
         }
+    );
+    h.server.reply(
+        "server.updateServer",
+        Ok(json!({"targetVersion":"1.1.0","method":"boot-service"})),
     );
     let mut update = h
         .runtime

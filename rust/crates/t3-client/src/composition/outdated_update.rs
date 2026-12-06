@@ -10,7 +10,10 @@ use super::server_updates::crosses_update_track;
 use super::*;
 use crate::connection::socket::PlatformSessionFactory;
 use crate::connection::{ConnectionMode, ConnectionResolver, OutdatedHostUpdateResult};
-use crate::services::updates::{OutdatedServerUpdateTarget, describe_outdated_server};
+use crate::services::updates::{
+    OutdatedServerUpdateTarget, describe_outdated_server, until_removed,
+};
+use std::collections::btree_map::Entry;
 use t3_contracts::environment::ORCHESTRATION_PROTOCOL_VERSION;
 use t3_contracts::server::ServerSelfUpdateInput;
 
@@ -25,14 +28,24 @@ pub enum OutdatedServer {
     Compatible { version: String },
 }
 
+pub(super) type PendingOutdatedUpdates = Rc<RefCell<BTreeMap<EnvironmentId, Rc<()>>>>;
+
 struct PendingOutdatedUpdate {
-    pending: Rc<RefCell<BTreeSet<EnvironmentId>>>,
+    pending: PendingOutdatedUpdates,
     environment: EnvironmentId,
+    reservation: Rc<()>,
 }
 
 impl Drop for PendingOutdatedUpdate {
     fn drop(&mut self) {
-        self.pending.borrow_mut().remove(&self.environment);
+        let mut pending = self.pending.borrow_mut();
+        // Removal can release the slot before this task observes cancellation.
+        if pending
+            .get(&self.environment)
+            .is_some_and(|reservation| Rc::ptr_eq(reservation, &self.reservation))
+        {
+            pending.remove(&self.environment);
+        }
     }
 }
 
@@ -141,23 +154,31 @@ impl<P: Platform + Clone + 'static> ClientRuntime<P> {
         from_version: Option<String>,
     ) -> LocalBoxFuture<'static, Result<String, ClientError>> {
         let pending = self.inner.pending_outdated_updates.clone();
-        if !pending.borrow_mut().insert(environment.clone()) {
-            return async { Err(ClientError::Cancelled) }.boxed_local();
+        let reservation = Rc::new(());
+        {
+            let mut pending = pending.borrow_mut();
+            let Entry::Vacant(entry) = pending.entry(environment.clone()) else {
+                return async { Err(ClientError::Cancelled) }.boxed_local();
+            };
+            entry.insert(reservation.clone());
         }
         let update = PendingOutdatedUpdate {
             pending,
             environment: environment.clone(),
+            reservation,
         };
+        if !self.server_update_required(environment) {
+            return async { Err(ClientError::Unsupported("outdated server update")) }.boxed_local();
+        }
+        let state = self.server_updates().state(environment.clone());
         let this = self.clone();
         let environment = environment.clone();
         self.owned(
             async move {
                 // Keep the reservation with the operation across navigation between controls.
                 let _update = update;
-                if !this.server_update_required(&environment) {
-                    return Err(ClientError::Unsupported("outdated server update"));
-                }
-                let (identity, routes) = this.outdated_target(&environment).await?;
+                let (identity, routes) =
+                    until_removed(&state, this.outdated_target(&environment)).await?;
                 let (resolver, factory) = this.outdated_resolver();
                 let restart = this.clone();
                 let restarted = environment.clone();
