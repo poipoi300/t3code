@@ -1026,6 +1026,27 @@ fn the_countdown_waits_for_every_server_handoff_before_the_servers_reconnect() {
 }
 
 #[test]
+fn a_server_that_finishes_during_the_countdown_settles_before_the_restart() {
+    let mut app = run_app(RunScenario::WithDesktop);
+    review(&mut app, "Update this app, 2 servers, and 1 provider");
+    confirm_and_order_providers_first(&mut app);
+    app.press_key("ctrl+shift+c").expect("alpha accepted");
+    app.wait_for("alpha resuming").expect("alpha handed off");
+    app.press_key("ctrl+shift+e").expect("beta accepted");
+    app.wait_for("beta resuming").expect("beta handed off");
+    app.wait_for("Restart in 5s").expect("countdown");
+    app.press_key("ctrl+shift+r").expect("alpha restarts");
+    app.wait_for("alpha succeeded")
+        .expect("alpha back during the countdown");
+    app.press("id:sidebar-update-capsule >> role:button >> nth=0")
+        .expect("open update progress during the countdown");
+    app.wait_for("role:dialog >> text:done")
+        .expect("alpha settles while the countdown runs");
+    assert_eq!(app.screen().count("role:dialog >> text:done"), Ok(1));
+    assert!(app.screen().shows("Restart in 5s"), "still counting down");
+}
+
+#[test]
 fn later_keeps_restart_to_update_in_the_capsule_when_a_server_failed() {
     let mut app = run_app(RunScenario::WithDesktop);
     review(&mut app, "Update this app, 2 servers, and 1 provider");
