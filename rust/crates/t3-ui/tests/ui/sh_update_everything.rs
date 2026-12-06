@@ -1173,10 +1173,17 @@ fn OutdatedFixture(props: OutdatedProps) -> impl IntoElement {
         descriptor["capabilities"]["serverSelfUpdate"] = json!("boot-service");
     });
     server.register("server.updateServer", CallKind::Unary);
-    server.reply(
-        "server.updateServer",
-        Ok(json!({"targetVersion":"1.1.0","method":"boot-service"})),
-    );
+    let accepted = json!({"targetVersion":"1.1.0","method":"boot-service"});
+    if props.settings {
+        let reply = RefCell::new(Some(server.defer_reply("server.updateServer")));
+        on_key("ctrl+shift+h", move |_| {
+            if let Some(reply) = reply.borrow_mut().take() {
+                reply.send(Ok(accepted.clone())).expect("update is waiting");
+            }
+        });
+    } else {
+        server.reply("server.updateServer", Ok(accepted));
+    }
     let platform = server.platform();
     let clock = platform.fake.clone();
     let client = ClientRuntime::new(
@@ -1200,6 +1207,28 @@ fn OutdatedFixture(props: OutdatedProps) -> impl IntoElement {
     });
     on_key("ctrl+shift+a", move |_| clock.advance(2_000));
     let seen = signal(String::new());
+    let stage = signal(String::new());
+    if props.settings {
+        use futures::StreamExt;
+        use t3_client::services::updates::{ServerUpdateStage, ServerUpdateState};
+        let state = client
+            .server_updates()
+            .state(EnvironmentId("machine".into()));
+        let mut changes = state.observe(0);
+        spawn(async move {
+            while changes.next().await.is_some() {
+                let current = match state.snapshot().value.as_deref() {
+                    Some(ServerUpdateState::Running {
+                        stage: ServerUpdateStage::Resuming,
+                        ..
+                    }) => "server is resuming",
+                    Some(ServerUpdateState::Running { .. }) => "server is downloading",
+                    _ => "",
+                };
+                stage.set(current.into());
+            }
+        });
+    }
     let wire = server.clone();
     let reader = client.clone();
     on_key("ctrl+shift+i", move |_| {
@@ -1237,7 +1266,8 @@ fn OutdatedFixture(props: OutdatedProps) -> impl IntoElement {
             .w_full()
             .h_full()
             .child(screen)
-            .child(text(move || seen.get())),
+            .child(text(move || seen.get()))
+            .child(text(move || stage.get())),
         Position::TopRight,
     )
 }
@@ -1304,7 +1334,15 @@ fn an_outdated_saved_server_updates_from_connection_settings() {
         .expect("inspect after pressing Update");
     app.wait_for("1 update calls, required true")
         .expect("one request before the server returns");
-    app.wait_for("Restarting…").expect("handed to the server");
+    app.wait_for("server is downloading").expect("reply held");
+    assert_eq!(app.screen().count(update), Ok(0));
+    let downloading = app.screen().shows("Downloading…");
+    app.press_key("ctrl+shift+h").expect("accept the update");
+    app.wait_for("server is resuming")
+        .expect("handed to the server");
+    assert_eq!(app.screen().count(update), Ok(0));
+    let restarting = app.screen().shows("Restarting…");
+    assert_eq!((downloading, restarting), (false, false));
     app.press_key("ctrl+shift+r")
         .expect("server comes back compatible");
     app.press_key("ctrl+shift+a").expect("poll again");

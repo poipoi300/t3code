@@ -3,7 +3,7 @@ use super::shell::{region, settings_page_container, settings_section};
 use crate::{
     i18n::{Text, Value, t, tr},
     runtime::{rt, services::connection, tasks::TaskOwner},
-    screens::connect::{ConnectionActions, outdated_update_control},
+    screens::connect::{ConnectionActions, OutdatedUpdateSurface, outdated_update_control},
     theme::tw,
     ui::{
         button::{ButtonContent, ButtonSize, ButtonVariant, button},
@@ -430,7 +430,12 @@ fn saved_environment(
                                         .app_class(tw("truncate text-xs text-muted-foreground")),
                                 ),
                         )
-                        .child(outdated_update_control(outdated_entry, actions, owner))
+                        .child(outdated_update_control(
+                            outdated_entry,
+                            actions,
+                            owner,
+                            OutdatedUpdateSurface::Settings,
+                        ))
                         .child(switch_control)
                         .child(services.map(|s| {
                             environment_menu(s, id, host, commands, relay_managed, routes_open, mcp)

@@ -1052,7 +1052,12 @@ fn saved_backend_list_row(
                         ))
                     })
                 }))
-                .child(outdated_update_control(entry, actions, owner)),
+                .child(outdated_update_control(
+                    entry,
+                    actions,
+                    owner,
+                    OutdatedUpdateSurface::Connect,
+                )),
         )
         .child(dynamic(move || {
             has_actions.then(|| {
@@ -1090,12 +1095,19 @@ fn saved_backend_list_row(
         }))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OutdatedUpdateSurface {
+    Connect,
+    Settings,
+}
+
 /// `OutdatedServerUpdateAction` for both saved-environment lists. The host reports its version
 /// through its descriptor before a session can open.
 pub(super) fn outdated_update_control(
     entry: Memo<Option<EnvironmentEntry>>,
     actions: Stored<Option<Rc<dyn ConnectionActions>>>,
     owner: Stored<Owner>,
+    surface: OutdatedUpdateSurface,
 ) -> impl IntoElement {
     let required = computed(move || {
         entry.with(|entry| {
@@ -1116,7 +1128,7 @@ pub(super) fn outdated_update_control(
         let actions = actions.get()?;
         actions.app_version()?;
         Some(untracked(move || {
-            outdated_update_row(id, label, actions, owner)
+            outdated_update_row(id, label, actions, owner, surface)
         }))
     })
 }
@@ -1126,10 +1138,10 @@ fn outdated_update_row(
     label: String,
     actions: Rc<dyn ConnectionActions>,
     owner: Stored<Owner>,
+    surface: OutdatedUpdateSurface,
 ) -> AnyElement {
     let described = signal(None::<OutdatedServer>);
     let state = signal(ServerUpdateState::Idle);
-    let pending = signal(false);
     let describing = actions.describe_outdated(&id);
     watch(async move {
         if let Ok(description) = describing.await {
@@ -1144,10 +1156,6 @@ fn outdated_update_row(
     });
     let server_label = tr("{label} server", &[("label", Value::Text(label))]);
     let press = Rc::new(move || {
-        if pending.get_untracked() {
-            return;
-        }
-        pending.set(true);
         let from = described.with_untracked(|description| match description {
             Some(OutdatedServer::Updatable { from } | OutdatedServer::CrossesTrack { from }) => {
                 Some(from.clone())
@@ -1159,9 +1167,7 @@ fn outdated_update_row(
         let server_label = server_label.clone();
         owner.get().run(|| {
             watch(async move {
-                let result = update.await;
-                pending.try_set(false);
-                match result {
+                match update.await {
                     Ok(version) => {
                         toast_manager().add(ToastOptions {
                             variant: ToastVariant::Success,
@@ -1192,12 +1198,19 @@ fn outdated_update_row(
             })
         });
     });
-    let content =
-        move |(description, state, busy): (Option<OutdatedServer>, ServerUpdateState, bool)| {
+    crate::screens::settings::shell::region(
+        move || (described.get(), state.get()),
+        move |(description, state)| {
+            let running = matches!(state, ServerUpdateState::Running { .. });
+            if running && matches!(surface, OutdatedUpdateSurface::Settings) {
+                return None;
+            }
             if matches!(description, Some(OutdatedServer::CrossesTrack { .. })) {
-                return text(t("Switch tracks in About → Update track"))
-                    .app_class(tw("text-xs text-muted-foreground"))
-                    .into_element();
+                return Some(
+                    text(t("Switch tracks in About → Update track"))
+                        .app_class(tw("text-xs text-muted-foreground"))
+                        .into_element(),
+                );
             }
             let (status, failed) = match &state {
                 ServerUpdateState::Running { stage, .. } => (
@@ -1210,9 +1223,8 @@ fn outdated_update_row(
                 ServerUpdateState::Failed { message, .. } => (Some(message.clone()), true),
                 _ => (None, false),
             };
-            let running = matches!(state, ServerUpdateState::Running { .. });
             let press = press.clone();
-            view()
+            let row = view()
                 .app_class(tw("mt-1 flex flex-col items-start gap-1"))
                 .child(status.map(|status| {
                     let line = text(status);
@@ -1232,15 +1244,12 @@ fn outdated_update_row(
                         }),
                         ButtonVariant::Outline,
                         ButtonSize::Xs,
-                        move || busy,
+                        || false,
                         move || press(),
                     )
-                }))
-                .into_element()
-        };
-    crate::screens::settings::shell::region(
-        move || (described.get(), state.get(), pending.get()),
-        content,
+                }));
+            Some(row.into_element())
+        },
     )
 }
 
