@@ -19,6 +19,7 @@ fn CommandFixture() -> impl IntoElement {
     let chosen = signal(String::from("<none>"));
     let generation = signal(0u32);
     let outside_presses = signal(0u32);
+    let page_presses = signal(0u32);
     on_key("ctrl+r", move |_| open.set(true));
     view()
         .w_full()
@@ -60,6 +61,16 @@ fn CommandFixture() -> impl IntoElement {
         .child(text(move || {
             format!("outside presses: {}", outside_presses.get())
         }))
+        .child(
+            view().absolute().bottom(px(16.0)).left(px(16.0)).child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("Page action")))
+                    .on_press(move || page_presses.update(|count| *count += 1))
+                    .child(text(move || {
+                        format!("page presses: {}", page_presses.get())
+                    })),
+            ),
+        )
         .child(command_dialog(open, "Command palette", move || {
             generation.update(|n| *n += 1);
             let changed = signal(false);
@@ -451,6 +462,39 @@ fn clicking_inside_the_palette_hits_its_content_and_keeps_it_open() {
         assert_eq!(app.screen().count("role:dialog"), Ok(1));
         assert!(app.screen().shows("outside presses: 0"));
     }
+}
+
+#[test]
+fn clicking_the_backdrop_during_exit_reaches_the_page() {
+    let mut app = fixture(DESKTOP);
+    app.press("role:button[Open palette]").expect("open");
+    let backdrop_selector = "id:command-dialog-backdrop";
+    let backdrop = app.screen().id(backdrop_selector).expect("backdrop");
+    let page_action = app
+        .screen()
+        .id("role:button[Page action]")
+        .expect("page action");
+    let nodes = app.screen().layout_nodes();
+    let bounds = |id| {
+        nodes
+            .iter()
+            .find(|node| node.id == id)
+            .expect("laid out view")
+            .bounds
+    };
+    let at = bounds(page_action).center() - bounds(backdrop).origin;
+
+    // Keep the manual clock in the exit so the retiring backdrop still covers the page.
+    app.engine()
+        .control()
+        .dispatch_event(backdrop, EventKind::PressDown, EventPayload::None);
+    app.wait_for("text:outside presses: 1")
+        .expect("exit begins");
+    assert_eq!(app.screen().id(backdrop_selector), Ok(backdrop));
+    app.click_at(backdrop_selector, at)
+        .expect("press through the backdrop");
+    assert!(app.screen().shows("page presses: 1"));
+    assert!(app.screen().shows("outside presses: 1"));
 }
 
 #[test]

@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use nsh_core::animation::{Easing, MotionChannel};
 use nsh_core::{
-    AccessibilityState,
+    AccessibilityState, PointerEvents,
     element::{IntoElements, Timing, desktop::title_bar},
     keymap::When,
     prelude::*,
@@ -418,6 +418,8 @@ pub fn command_dialog<E: IntoElement>(
             let label = label.clone();
             let (backdrop, content) = popup();
             crate::ui::dialog::modal_layer(backdrop)
+                // The backdrop owns outside presses while the modal is mounted.
+                .pointer_events(PointerEvents::BoxNone)
                 .label(move || label.resolve())
                 // Keep the native layer alive until both explicit CSS-equivalent tracks end.
                 .animation(ModalAnimation::None)
@@ -520,7 +522,7 @@ pub fn command_dialog_popup(
     let dialog = use_context::<DialogScope>();
     let popup_motion = dialog.map_or_else(motion, |dialog| dialog.popup_motion);
     let backdrop = command_dialog_backdrop(on_backdrop_pointer_down);
-    let content = view().w_full().h_full()
+    let content = view().w_full().h_full().pointer_events(PointerEvents::BoxNone)
         .child(command_dialog_viewport(view()
             .app_class(tw("relative flex min-h-0 w-full min-w-0 flex-col outline-none rounded-2xl border border-contrast-foreground/10 dark:border-white/8 bg-background/80 backdrop-blur-[12px] dark:backdrop-blur-[16px] backdrop-saturate-[1.14] dark:backdrop-saturate-[1.08] shadow-[0_24px_64px_-24px_rgb(0_0_0/65%)] dark:inset-shadow-[0_1px_rgb(255_255_255/4%)] dark:shadow-[0_24px_72px_-20px_rgb(0_0_0/90%)] pointer-events-auto max-h-105 max-w-xl text-foreground"))
             .bind_motion(&popup_motion)
