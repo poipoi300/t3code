@@ -887,6 +887,8 @@ fn denied() -> Error {
 /// The typed status of a folder whose repository no longer matches its binding, named as
 /// orchestration names it (`checkpoint.git.repository-changed`); never "not a repository".
 pub const REPOSITORY_CHANGED_OPERATION: &str = "checkpoint.git.repository-changed";
+/// The `command` of refusals that come from the saved repository bindings, not from a Git command.
+const REPOSITORY_BINDINGS_SOURCE: &str = "repository-bindings";
 
 /// What the saved bindings hold for a folder (t3-git re-review 4 F3, F4).
 #[derive(Debug, Clone)]
@@ -970,14 +972,14 @@ impl SavedRepositoryBindings for crate::adapters::orchestration::OrchestrationAd
 
 #[cfg(feature = "local-services")]
 pub(crate) fn unreadable_saved_bindings() -> Error {
-    error(saved_bindings_error("read"), "repository-bindings")
+    error(saved_bindings_error("read"), REPOSITORY_BINDINGS_SOURCE)
 }
 
 #[cfg(feature = "local-services")]
 fn saved_bindings_error(action: &str) -> GitError {
     t3_git::CommandError {
-        operation: "repository-bindings".into(),
-        command: "repository-bindings".into(),
+        operation: REPOSITORY_BINDINGS_SOURCE.into(),
+        command: REPOSITORY_BINDINGS_SOURCE.into(),
         cwd: String::new(),
         argument_count: 0,
         exit_code: None,
@@ -999,6 +1001,7 @@ fn error(error: GitError, operation: &str) -> Error {
             detail: format!(
                 "This folder no longer belongs to the repository it was bound to: {detail} T3 Code will not read it until the folder is restored or you trust the repository again."
             ),
+            command: REPOSITORY_BINDINGS_SOURCE.into(),
             ..command_error(operation)
         })),
         GitError::Vcs(failure) => Error::Vcs(Box::new(failure.error)),
@@ -1575,6 +1578,30 @@ mod unreadable_saved_bindings_tests {
                 assert_eq!(
                     error.detail,
                     "The saved repository bindings file (repository-bindings.json) could not be read."
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// A repository-changed refusal compares the folder with its saved binding; it runs no Git
+    /// command, so its source is the bindings, as for an unreadable bindings file, and its
+    /// operation stays `checkpoint.git.repository-changed`.
+    #[test]
+    fn a_repository_changed_refusal_names_the_bindings_and_no_git_command() {
+        let refusal = t3_git::GitError::RepositoryChanged {
+            path: "/work/tree".into(),
+            detail: "Its Git directory is not the one it was bound to.",
+        };
+        match super::error(refusal, "status") {
+            super::Error::Git(error) => {
+                assert_eq!(error.operation, super::REPOSITORY_CHANGED_OPERATION);
+                assert_eq!(error.command, "repository-bindings");
+                assert_eq!(error.cwd, "");
+                assert!(
+                    !error.detail.contains("/work/tree"),
+                    "the changed path stays out: {}",
+                    error.detail
                 );
             }
             other => panic!("unexpected error: {other:?}"),
