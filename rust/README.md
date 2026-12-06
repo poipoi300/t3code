@@ -28,6 +28,21 @@ approximations, bounded arbitrary exhaustion, and decode-only tag aliases.
 Rust tests report registered type coverage and list every unregistered schema.
 Round trips check wire preservation, not equivalent input validation or behavior.
 
+## Run on Linux
+
+From the repository root:
+
+```sh
+vp run rust:server
+vp run rust:desktop
+vp run rust:desktop:build
+```
+
+The server defaults to a free loopback port. The GTK desktop starts and supervises
+its own server and skips occupied ports starting at 3773. Both use
+`~/.t3-rust-dev` by default. See [the shell guide](shells/README.md#run-on-linux)
+for the system packages, direct Node commands and T3 home overrides.
+
 ## Shared Rust UI (NSH)
 
 From the repository root, in PowerShell 7 on Windows, with Rust 1.99+, MSVC C++

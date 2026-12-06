@@ -4,15 +4,61 @@ All screens, state, tokens and primitives live in `../crates/t3-ui`. Shells only
 register that crate and start a backend. `desktop` selects Win32 on Windows,
 AppKit on macOS and GTK on Linux. `gpui` is a separate embedding entry point:
 NSH's CLI does not package GPUI Rust apps, and its dependency graph should not
-be enabled by a normal native build. `ui.ps1` fills the checked-in desktop
-`Cargo.toml.in` templates from the shared crate's pin; the resulting manifests
-are ignored. Only the templates and entry points are hand maintained.
+be enabled by a normal native build. The run scripts fill the checked-in
+`Cargo.toml.in` templates from the shared crate's pin. The generated manifests
+are ignored.
 
-Without PowerShell, `node rust/shells/ui.ts <generate|install-cli|check>` does the same three steps
-on any platform: it fills the templates, installs the pinned NSH CLI under `<target>/tools`, and runs
-the format, Clippy and wasm checks. Like `ui.ps1`, it builds under `$T3_SHELLS_TARGET` or
-`shells/target` and ignores an ambient `CARGO_TARGET_DIR`. Packaging (`all`, `web`, `android`,
-`ios`) is still `ui.ps1` or the CLI directly.
+## Run on Linux
+
+Use the Node version pinned in the root `package.json` and the Rust toolchain
+pinned in `rust/rust-toolchain.toml`. The server needs Git and `base-devel`
+on Arch. The desktop also needs GTK 4 and **WebKitGTK 6.0** (`gtk4`
+and `webkitgtk-6.0` on Arch) with their `pkg-config` files. Check availability
+with `pkg-config --modversion gtk4 webkitgtk-6.0`.
+
+From the repository root:
+
+```sh
+node rust/shells/ui.ts server
+node rust/shells/ui.ts desktop
+node rust/shells/ui.ts desktop-build
+```
+
+The corresponding root scripts are `vp run rust:server`,
+`vp run rust:desktop` and `vp run rust:desktop:build`. The server uses
+`t3-server`'s default feature set, which includes local services, provider
+adapters and the RPC services used by the desktop. Flags after `--` go to
+`t3`. By default the standalone server binds a free port on `127.0.0.1`
+and prints its connection details in the terminal.
+
+`desktop` builds both executables, stages the UI assets next to the desktop
+binary, and points `T3CODE_SERVER_PATH` at the newly built server. The desktop
+supervisor scans loopback ports starting at 3773 and skips busy ports. To
+choose a fixed port, set `T3CODE_PORT` or run the standalone server with
+`vp run rust:server -- --port 18763`. `desktop-build` prints both
+executable paths and exits.
+
+On first launch, leave the desktop open and run `vp run rust:server -- pair`
+in another terminal. Use the same `T3CODE_HOME` if you set an override. Paste
+the pairing URL into **Connect to T3 Code**.
+
+Both launchers use `~/.t3-rust-dev` by default. Set `T3CODE_HOME` to an
+absolute path to choose another data directory. The standalone server also
+accepts `--home-dir` and `--base-dir`. To use real data, stop the process
+that owns the home first and then run, for example,
+`T3CODE_HOME="$HOME/.t3" node rust/shells/ui.ts desktop`. The server
+requires exclusive ownership of its home. To run both dev commands at once,
+give each a different `T3CODE_HOME`.
+
+Desktop builds use `T3_SHELLS_TARGET` or `rust/shells/target`. The server
+build uses the Rust workspace's target directory and honours `CARGO_TARGET_DIR`.
+
+Without PowerShell, `ui.ts generate` fills the templates, `ui.ts install-cli`
+installs the pinned NSH CLI under the shell target's `tools` directory, and
+`ui.ts check` runs the format, Clippy and wasm checks (with `clang` and
+`llvm-ar` on PATH). Web packaging and serving use `ui.ps1` or the pinned
+NSH CLI directly. The browser build has a separate generated wasm runner and
+has no verified Linux launch command in `ui.ts`.
 
 `nsh.json` is the packaging entry for **web (HTML/wasm), Android and iOS**, and
 native desktop bundles. The pinned CLI owns the runners it generates below
@@ -76,4 +122,4 @@ pwsh -NoProfile -File rust/shells/ui.ps1 ios -SigningIdentity 'Apple Development
 They require Xcode, the matching Apple Rust targets and (for devices) your signing
 identity/profile. Native `desktop` also selects AppKit on macOS; GPUI's macOS
 build additionally needs the Metal toolchain. Apple compilation, signing,
-installation and rendering are unverified here. Linux/GTK is source-inspected only.
+installation and rendering are unverified here.

@@ -1,31 +1,44 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants, homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const shellRoot = fileURLToPath(new URL(".", import.meta.url));
+const rustRoot = resolve(shellRoot, "..");
 const uiManifest = join(shellRoot, "../crates/t3-ui/Cargo.toml");
 const desktopManifest = join(shellRoot, "desktop/Cargo.toml");
 const gpuiManifest = join(shellRoot, "gpui/Cargo.toml");
 // As in ui.ps1: T3_SHELLS_TARGET or shells/target, never an ambient CARGO_TARGET_DIR, so the UI and
 // shell workspaces stay independent of rust/target.
 const target = resolve(process.env.T3_SHELLS_TARGET || join(shellRoot, "target"));
+const serverBuildEnv = { ...process.env };
+if (serverBuildEnv.CARGO_HOME) serverBuildEnv.CARGO_HOME = resolve(serverBuildEnv.CARGO_HOME);
+if (serverBuildEnv.CARGO_TARGET_DIR) {
+  serverBuildEnv.CARGO_TARGET_DIR = resolve(serverBuildEnv.CARGO_TARGET_DIR);
+}
 const env: NodeJS.ProcessEnv = {
-  ...process.env,
+  ...serverBuildEnv,
   CARGO_TARGET_DIR: target,
   RUST_MIN_STACK: process.env.RUST_MIN_STACK ?? "268435456",
 };
-if (env.CARGO_HOME) env.CARGO_HOME = resolve(env.CARGO_HOME);
 
 function cargo(args: string[], capture = false): string {
   return run("cargo", args, capture);
 }
 
-function run(program: string, args: string[], capture = false): string {
+type CommandOptions = { cwd: string; env: NodeJS.ProcessEnv };
+
+function run(
+  program: string,
+  args: string[],
+  capture = false,
+  options: CommandOptions = { cwd: shellRoot, env },
+): string {
   const result = spawnSync(program, args, {
-    cwd: shellRoot,
-    env,
+    ...options,
     encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ["inherit", capture ? "pipe" : "inherit", "inherit"],
   });
   if (result.error) throw result.error;
@@ -56,10 +69,107 @@ function nshPin(): { url: string; revision: string } {
   return { url, revision };
 }
 
+type CargoArtifact = {
+  reason: string;
+  target?: { name: string };
+  executable?: string | null;
+};
+
+function buildBinary(name: string, args: string[], options?: CommandOptions): string {
+  const output = run(
+    "cargo",
+    ["build", "--locked", "--bin", name, "--message-format=json-render-diagnostics", ...args],
+    true,
+    options,
+  );
+  for (const line of output.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    const artifact: CargoArtifact = JSON.parse(line);
+    if (
+      artifact.reason === "compiler-artifact" &&
+      artifact.target?.name === name &&
+      artifact.executable
+    ) {
+      return artifact.executable;
+    }
+  }
+  throw new Error(`Cargo did not report a path for ${name}`);
+}
+
+function buildServer(): string {
+  // The default features include local-services, provider adapters and the desktop RPC services.
+  return buildBinary("t3", ["-p", "t3-server"], { cwd: rustRoot, env: serverBuildEnv });
+}
+
+function buildDesktop(): string {
+  const desktop = buildBinary("t3-desktop", ["--manifest-path", desktopManifest]);
+  const assets = join(dirname(desktop), "assets", "@t3-ui");
+  rmSync(assets, { recursive: true, force: true });
+  cpSync(join(dirname(uiManifest), "assets"), assets, { recursive: true });
+  return desktop;
+}
+
+function launch(program: string, args: string[], runtimeEnv: NodeJS.ProcessEnv): void {
+  const child = spawn(program, args, { env: runtimeEnv, stdio: "inherit" });
+  const interrupt = () => child.kill("SIGINT");
+  const terminate = () => child.kill("SIGTERM");
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  child.once("error", (error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+  child.once("close", (code, signal) => {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    process.exitCode ??= code ?? (signal ? 128 + constants.signals[signal] : 1);
+  });
+}
+
+function devHome(): string {
+  return process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3-rust-dev");
+}
+
+function serverArguments(args: string[], home: string): string[] {
+  let explicitHome = false;
+  for (const [index, arg] of args.entries()) {
+    if (arg === "--") break;
+    const [, flag, inlineValue] = /^(--(?:home|base)-dir)(?:=(.*))?$/s.exec(arg) ?? [];
+    if (!flag) continue;
+    if (!(inlineValue ?? args[index + 1])?.trim()) {
+      throw new Error(`${flag} requires a non-empty directory`);
+    }
+    explicitHome = true;
+  }
+  // The CLI gives its worktree home precedence over T3CODE_HOME. Pass the
+  // launcher's selection explicitly unless the caller chose a home by flag.
+  return explicitHome ? args : ["--base-dir", home, ...args];
+}
+
 function main(): void {
-  const [action, ...extra] = process.argv.slice(2);
-  if (extra.length || (action !== "generate" && action !== "install-cli" && action !== "check")) {
-    console.error("Usage: node rust/shells/ui.ts <generate|install-cli|check>");
+  const [action, separator, ...serverArgs] = process.argv.slice(2);
+  if (action === "server" && (separator === undefined || separator === "--")) {
+    const home = devHome();
+    const args = serverArguments(serverArgs, home);
+    launch(buildServer(), args, {
+      ...process.env,
+      T3CODE_HOME: home,
+      T3CODE_PORT: process.env.T3CODE_PORT || "0",
+      T3CODE_NO_BROWSER: process.env.T3CODE_NO_BROWSER || "true",
+    });
+    return;
+  }
+
+  if (
+    separator !== undefined ||
+    (action !== "generate" &&
+      action !== "install-cli" &&
+      action !== "check" &&
+      action !== "desktop" &&
+      action !== "desktop-build")
+  ) {
+    console.error("Usage: node rust/shells/ui.ts <generate|install-cli|check|desktop|desktop-build>");
+    console.error("       node rust/shells/ui.ts server [-- <t3 args>]");
     process.exitCode = 2;
     return;
   }
@@ -71,6 +181,21 @@ function main(): void {
       manifest,
       template.replaceAll("@NSH_GIT@", url).replaceAll("@NSH_REV@", revision),
     );
+  }
+
+  if (action === "desktop" || action === "desktop-build") {
+    const server = buildServer();
+    const desktop = buildDesktop();
+    if (action === "desktop-build") {
+      console.log(`desktop: ${desktop}`);
+      console.log(`server:  ${server}`);
+    } else {
+      launch(desktop, [], {
+        ...process.env,
+        T3CODE_HOME: devHome(),
+        T3CODE_SERVER_PATH: server,
+      });
+    }
   }
 
   if (action === "install-cli") {
