@@ -5,7 +5,7 @@ use tokio::sync::watch;
 pub fn inhibitor_command(platform: &str, pid: u32) -> Option<t3_process::ProcessOptions> {
     let options=match platform {
         "darwin"=>t3_process::ProcessOptions::new("caffeinate").args(["-i","-w",&pid.to_string()]),
-        "linux"=>t3_process::ProcessOptions::new("systemd-inhibit").args(["--what=idle:sleep","--who=T3 Code","--why=Agents are working","--mode=block","tail",&format!("--pid={pid}"),"-f","/dev/null"]),
+        "linux"=>t3_process::ProcessOptions::new("systemd-inhibit").args(["--what=idle:sleep","--who=T3 Code","--why=Agents are working","--mode=block","--no-ask-password","tail",&format!("--pid={pid}"),"-f","/dev/null"]),
         "win32"|"windows"=>t3_process::ProcessOptions::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("$t = Add-Type -Name Power -Namespace T3 -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; [void]$t::SetThreadExecutionState([uint32]2147483649); Wait-Process -Id {pid}")]),
         _=>return None,
     };

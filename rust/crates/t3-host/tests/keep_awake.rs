@@ -66,6 +66,7 @@ fn inhibitor_commands_match_platform_lifetime_and_no_display_sleep_flags() {
             "--who=T3 Code",
             "--why=Agents are working",
             "--mode=block",
+            "--no-ask-password",
             "tail",
             "--pid=123",
             "-f",
