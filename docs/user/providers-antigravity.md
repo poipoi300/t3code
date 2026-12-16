@@ -105,8 +105,10 @@ wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 [commands and skills](./composer.md#commands-and-skills) for invoking them.
 
 Skills for every project go in `~/.gemini/config/skills` or
-`~/.gemini/antigravity-cli/skills`. Antigravity does not read `~/.agents/skills`,
-so a skill there only appears when the project itself is your home directory.
+`~/.gemini/antigravity-cli/skills`. Antigravity 1.5.16 and later also loads skills
+from `~/.agents/skills`, but T3 Code's skill list shows those only when the project
+is your home directory. To pick one from the composer elsewhere, put it in one of the
+folders above.
 
 Antigravity receives images and audio directly, and reads PDFs and text files as
 documents. With the managed runtime on macOS and Linux, an MP4 video up to 20 MiB
