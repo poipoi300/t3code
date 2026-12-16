@@ -114,8 +114,11 @@ server's own origin; `t3 pair` prints TypeScript's link on the dev URL and a
   lists the sources and the stricter refusals). The `T3CODE_DEV_MANAGED_*` overrides need the
   non-default `dev-policy-overrides` feature in a debug build. Policy-locked settings are not
   applied.
-- Not ported or refused at start: LAN fencing (`--lan`), Tailscale Serve, the desktop bootstrap
-  descriptor, project auto-bootstrap from the working directory.
+- Not ported or refused at start: LAN fencing (`--lan`), Tailscale Serve, project auto-bootstrap
+  from the working directory.
+- The desktop bootstrap descriptor (`--bootstrap-fd`) is read on Unix and on Windows MSVC builds;
+  other targets, `windows-gnu` included, refuse it at start. For the Windows reader's status, see
+  [Unsafe code](#unsafe-code).
 - A checkpoint file restore refuses while the thread has a live terminal (setup scripts run in
   terminals), naming it; terminal opens, input and setup scripts for the thread wait until the
   restore returns (`adapters/terminal.rs`, t3-git H-2). TypeScript restores under live writers.
@@ -127,6 +130,27 @@ server's own origin; `t3 pair` prints TypeScript's link on the dev URL and a
   `resolveHostCliCommand` is not ported.
 - Served methods and the blockers of the rest: `briefs/server-unserved.md` in the notes, and
   `RunningServer::unserved_methods`.
+
+## Unsafe code
+
+The workspace denies `unsafe_code`. The maintainer approved one exception in this crate, for this
+adapter only: `src/cli/bootstrap/windows.rs` (MSVC targets), which reads the desktop's
+`--bootstrap-fd` envelope from an inherited CRT descriptor (Electron: 3, the Rust desktop shell: 0)
+under the same one-line, one-second rule as `apps/server/src/bootstrap.ts`. Its module doc says why
+`unsafe` is needed and lists the invariants every `// SAFETY:` comment relies on. The Unix reader
+uses safe APIs.
+
+- `rg -n -t rust 'allow\(unsafe_code\)' rust/crates/t3-server` lists only that module's
+  declaration. A new `extern` declaration or `unsafe` block in the module needs its own sign-off;
+  the approval does not extend to it.
+- The workspace does not turn on `clippy::undocumented_unsafe_blocks`. On Windows, run
+  `cargo clippy -p t3-server --manifest-path rust/Cargo.toml --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks`.
+  Checking the whole crate for `x86_64-pc-windows-msvc` elsewhere needs MSVC (`ring`). Instead,
+  copy the module into an edition-2024 scratch crate with this crate's `windows-sys` entry and a
+  caller of `read_first_line`, then run the same clippy flags with `--target x86_64-pc-windows-msvc`.
+- Not yet validated on Windows: the crate has never been built or run there. Do not rely on the
+  adapter until the Windows test-run checklist in
+  [poipoi300/t3code#1](https://github.com/poipoi300/t3code/issues/1) passes.
 
 ## Run and verify
 
